@@ -14,7 +14,7 @@ use crate::stream::{self, AudioQueue, FrameQueue};
 use crate::jitter::{self, Playout};
 use crate::telemetry;
 use anyhow::{Context, Result, bail};
-use mpvlink_rtc::h264::{FrameAssembler, is_keyframe};
+use mpvlink_rtc::codec::{FrameAssembler, VideoCodec};
 use mpvlink_rtc::peer::{self, ConnectionState, PeerEvent, new_peer_connection};
 use mpvlink_rtc::proto::{AnimeEpisode, FEATURE_NOW_PLAYING, PeerId, PeerInfo, ServerMsg, Signal};
 use mpvlink_rtc::publish::Publisher;
@@ -50,7 +50,8 @@ pub enum SessionEvent {
     Status(String),
     /// Video from `peer` arrived: play `mpvlink://ROOM/PEER`, plus its audio
     /// track if `audio`.
-    WatchStarted { peer: PeerId, name: String, audio: bool },
+    /// (Again when the video's codec changes.)
+    WatchStarted { peer: PeerId, name: String, audio: bool, codec: VideoCodec },
     /// Audio from `peer` started after its video did: add the audio track.
     AudioStarted { peer: PeerId },
     /// The stream we were watching ended.
@@ -353,6 +354,7 @@ async fn run(
         pipeline: None,
         subtitle: String::new(),
         subtitle_lines: false,
+        notices: (String::new(), Vec::new()),
         sent_subtitle: String::new(),
         joined: false,
         now_playing_relayed: false,
@@ -409,6 +411,9 @@ struct Room {
     /// Whether viewers get it as text (our stream has no text subtitles
     /// drawn in), and what they were last sent.
     subtitle_lines: bool,
+    /// The file streamed, and the notices from the pipeline shown for it
+    /// (each once: the stream restarts for seeks and track changes).
+    notices: (String, Vec<String>),
     sent_subtitle: String,
     joined: bool,
     /// The server relays now-playing and position signals.
@@ -579,6 +584,9 @@ impl Room {
                     return;
                 }
                 let title = source.title.clone();
+                if self.notices.0 != source.path {
+                    self.notices = (source.path.clone(), Vec::new());
+                }
                 // Text lines only when there's nothing better: not drawn in,
                 // and not sent as tracks.
                 self.subtitle_lines = !source.tracks_for_viewers && !matches!(source.subtitles, Some(BurnIn::Text { .. }));
@@ -591,6 +599,10 @@ impl Room {
                     publisher.set_pack(pack);
                     publisher
                 });
+                // What viewers will most likely get (the pipeline says for sure).
+                if let Some(codec) = source.encoding.expected_codec() {
+                    publisher.set_codec(codec);
+                }
                 let frames = publisher.frames();
                 self.pipeline = Some(Pipeline::start(*source, frames, self.pipeline_events.clone()));
                 self.signaling.set_streaming(true);
@@ -657,9 +669,21 @@ impl Room {
 
     fn on_pipeline(&mut self, event: PipelineEvent) {
         match event {
-            PipelineEvent::Started { encoder, kbps } => {
-                eprintln!("[mpvlink] streaming with {encoder} at {kbps} kb/s");
-                telemetry::stream_started(&encoder, kbps);
+            PipelineEvent::Codec(codec) => {
+                if let Some(p) = self.publisher.as_mut() {
+                    p.set_codec(codec);
+                }
+            }
+            PipelineEvent::Started { encoder, kbps, codec } => {
+                eprintln!("[mpvlink] streaming {} with {encoder} at {kbps} kb/s", codec.name());
+                let how = if encoder == "copy" { "as the file" } else { encoder.as_str() };
+                telemetry::stream_started(&format!("{} · {how}", codec.name()), kbps);
+            }
+            PipelineEvent::Notice(message) => {
+                if !self.notices.1.contains(&message) {
+                    self.status(message.clone());
+                    self.notices.1.push(message);
+                }
             }
             PipelineEvent::TextSubtitlesUnsupported => {
                 self.subtitle_lines = true;
@@ -679,6 +703,7 @@ impl Room {
         self.pack = None;
         telemetry::stream_stopped();
         self.subtitle.clear();
+        self.notices = Default::default();
         self.sent_subtitle.clear();
         self.signaling.set_streaming(false);
         self.update(|s| s.set_my_streaming(false));
@@ -778,7 +803,7 @@ struct Receiver {
 
 impl Receiver {
     async fn run(self, offer: String) -> Result<()> {
-        let (pc, mut events) = new_peer_connection(&self.ice_servers).await?;
+        let (pc, mut events) = new_peer_connection(&self.ice_servers, &VideoCodec::ALL).await?;
         let recvonly = || RTCRtpTransceiverInit { direction: RTCRtpTransceiverDirection::Recvonly, ..Default::default() };
         pc.add_transceiver_from_kind(RtpCodecKind::Video, Some(recvonly())).await?;
         // Streams from mpv carry audio; the test sender's don't.
@@ -862,6 +887,9 @@ struct Started {
     audio: AtomicBool,
 }
 
+/// How long after the sender starts over its timing is settled.
+const RUN_SETTLES: Duration = Duration::from_secs(1);
+
 /// How often viewers are told the playback position.
 const POSITION_EVERY: Duration = Duration::from_secs(5);
 
@@ -878,13 +906,20 @@ async fn read_video(
     started: Arc<Started>,
     notify: Notify,
 ) {
-    let mut assembler = FrameAssembler::new();
+    // Made for the codec of the first packet.
+    let mut assembler: Option<FrameAssembler> = None;
     let mut last_request: Option<Instant> = None;
     let mut playout = Playout::new();
     // Packet trouble since the last report: gaps, and packets that came
     // after later ones (out of order).
     let (mut losses, mut out_of_order) = (0u32, 0u32);
     let mut newest_seq: Option<u16> = None;
+    // What the plugin was told the video is in.
+    let mut announced: Option<VideoCodec> = None;
+    // The sender's encoder run the last frame came from, and when to time
+    // frames afresh again once a new run has settled.
+    let mut run: Option<u32> = None;
+    let mut settled_at: Option<Instant> = None;
 
     while let Some(event) = track.poll().await {
         let TrackRemoteEvent::OnRtpPacket(packet) = event else { continue };
@@ -894,6 +929,11 @@ async fn read_video(
         } else {
             newest_seq = Some(seq);
         }
+        let Some(codec) = VideoCodec::from_payload_type(packet.header.payload_type) else { continue };
+        let assembler = match &mut assembler {
+            Some(a) if a.codec() == codec => a,
+            _ => assembler.insert(FrameAssembler::new(codec)),
+        };
         let pushed = assembler.push(seq, packet.header.marker, &packet.payload);
         telemetry::media_received(packet.payload.len());
         losses += u32::from(pushed.lost);
@@ -903,21 +943,40 @@ async fn read_video(
         }
         let mut want_keyframe = pushed.lost || assembler.waiting_for_keyframe();
         if let Some(frame) = pushed.frame {
-            let keyframe = is_keyframe(&frame);
+            let keyframe = codec.is_keyframe(&frame);
+            let position = codec.read_position(&frame);
+            // The sender's encoder started over (a seek, say): so does the
+            // timing, and again a moment later, once the sender's clock has
+            // settled at the new place.
+            if let Some(p) = position {
+                if run.is_some_and(|r| r != p.run) {
+                    playout.restart();
+                    settled_at = Some(Instant::now() + RUN_SETTLES);
+                }
+                run = Some(p.run);
+            }
+            if settled_at.is_some_and(|t| Instant::now() >= t) {
+                playout.restart();
+                settled_at = None;
+            }
             let smoothing = jitter::smoothing();
             let show = playout.schedule(Instant::now(), packet.header.timestamp, smoothing);
             telemetry::frame_received(playout.last_frame());
-            let position = mpvlink_rtc::h264::read_position(&frame);
-            want_keyframe |= media.video.push(frame, keyframe, show, position);
+            want_keyframe |= media.video.push(frame, codec, keyframe, show, position);
             if let Some(report) = playout.report(smoothing) {
                 eprintln!("[mpvlink] receiving: {report}; {losses} losses, {out_of_order} out of order");
                 (losses, out_of_order) = (0, 0);
             }
-            if keyframe && !started.video.swap(true, Ordering::SeqCst) {
+            if keyframe && announced != Some(codec) {
+                announced = Some(codec);
                 // Audio arrives continuously, so by the first keyframe it's
                 // flowing if the stream has any.
-                let audio = media.audio.active() && !started.audio.swap(true, Ordering::SeqCst);
-                notify(SessionEvent::WatchStarted { peer: publisher, name: name.clone(), audio });
+                let audio = if started.video.swap(true, Ordering::SeqCst) {
+                    started.audio.load(Ordering::SeqCst)
+                } else {
+                    media.audio.active() && !started.audio.swap(true, Ordering::SeqCst)
+                };
+                notify(SessionEvent::WatchStarted { peer: publisher, name: name.clone(), audio, codec });
             }
         }
         if want_keyframe && last_request.is_none_or(|t| t.elapsed() >= KEYFRAME_REQUEST_INTERVAL) {

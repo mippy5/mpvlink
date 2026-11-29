@@ -1,5 +1,6 @@
-//! Streaming a file: ffmpeg encodes it to H.264, and frames are sent as mpv's
-//! own playback reaches them.
+//! Streaming a file: ffmpeg encodes its video (H.264, H.265 or AV1; see
+//! [`crate::encoding`]) or passes it through as it is, and frames are sent
+//! as mpv's own playback reaches them.
 //!
 //! mpv is the only clock. ffmpeg runs as fast as it can (its output pipe
 //! fills up and makes it wait), each frame carries its position in the file,
@@ -7,11 +8,12 @@
 //! changes and encoder delay are all handled by the same rule. Seeks restart
 //! ffmpeg at the new position.
 
-use crate::bitrate::{self, Bitrate};
+use crate::bitrate::{self, Bitrate, SourceVideo};
+use crate::encoding::{self, Encoding, Format};
 use crate::jitter::{SendMeter, SmoothClock};
 use crate::mpegts::{Kind, TsDemuxer, TsFrame, opus_samples};
 use crate::substyle::{AssHeader, SubStyle};
-use mpvlink_rtc::h264::is_keyframe;
+use mpvlink_rtc::codec::{HeaderCache, Position, VideoCodec};
 use mpvlink_rtc::publish::Frame;
 use std::io::Read;
 use std::path::PathBuf;
@@ -27,14 +29,15 @@ use tokio::sync::broadcast;
 /// mpv's playback position in seconds, or None while there isn't one.
 pub type Clock = Arc<dyn Fn() -> Option<f64> + Send + Sync>;
 
-/// Encoders to try, best first. Hardware ones are nearly free; any that this
-/// ffmpeg lacks, or that fail to start (no such GPU), are skipped.
-const ENCODERS: &[&str] = &["h264_videotoolbox", "h264_nvenc", "h264_qsv", "libx264", "libopenh264"];
-
 /// Encoded frames ffmpeg can get ahead of playback by: in the pipe to us,
 /// and waiting here to be sent (video and audio together).
 const LOOKAHEAD_FRAMES: usize = 48;
 const MAX_PENDING: usize = 96;
+/// Video this late goes out in a burst (copied video after a seek starts at
+/// the keyframe before it): it's stamped as the burst it is, so viewers'
+/// smoothing doesn't take it for network delay.
+const BURST_LATE: f64 = 0.05;
+const BURST_GAP: f64 = 0.001;
 /// A frame due this far after mpv's position means playback jumped back
 /// (start over there); this far before it, ffmpeg is behind (skip ahead to
 /// the next keyframe rather than sending a backlog).
@@ -120,6 +123,7 @@ pub struct StreamSource {
     /// The ffmpeg executable.
     pub ffmpeg: String,
     pub bitrate: Bitrate,
+    pub encoding: Encoding,
     pub clock: Clock,
     /// mpv's playback speed.
     pub speed: Clock,
@@ -129,8 +133,12 @@ pub struct StreamSource {
 
 #[derive(Debug)]
 pub enum PipelineEvent {
-    /// Encoding works; `encoder` is the one in use.
-    Started { encoder: String, kbps: u32 },
+    /// The video will be in this codec (sent before any frame of it).
+    Codec(VideoCodec),
+    /// Encoding works; `encoder` is the one in use ("copy": none).
+    Started { encoder: String, kbps: u32, codec: VideoCodec },
+    /// The video isn't made as asked (and why), for the streamer to see.
+    Notice(String),
     /// This ffmpeg can't draw text subtitles (no libass): they're left out
     /// of the video, so viewers need them as text instead.
     TextSubtitlesUnsupported,
@@ -155,7 +163,7 @@ impl Pipeline {
         let (s, c) = (stop.clone(), child.clone());
         let thread = std::thread::Builder::new()
             .name("mpvlink-ffmpeg".into())
-            .spawn(move || Runner { source, frames, events, stop: s, child: c, extras: Extras::default() }.run())
+            .spawn(move || Runner { source, frames, events, stop: s, child: c, extras: Extras::default(), runs: AtomicU64::new(0) }.run())
             .ok();
         Self { stop, child, thread }
     }
@@ -175,13 +183,49 @@ impl Drop for Pipeline {
 
 /// A frame waiting until it's due.
 struct Pending {
-    data: Vec<u8>,
+    data: bytes::Bytes,
     audio: bool,
     keyframe: bool,
-    /// Its position in the file, and when (on mpv's clock) to send it.
-    file_time: f64,
+    /// Its position in the file (when it's shown, and decoded), and when
+    /// (on mpv's clock) to send it: when it's decoded, so frames go out in
+    /// the order and at the pace a decoder takes them.
+    position: Position,
     at: f64,
     duration: Duration,
+}
+
+/// How the video is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Video {
+    /// The file's own, as it is.
+    Copy(VideoCodec),
+    Encode { codec: VideoCodec, encoder: &'static str },
+}
+
+impl Video {
+    fn codec(self) -> VideoCodec {
+        match self {
+            Self::Copy(c) | Self::Encode { codec: c, .. } => c,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Copy(_) => "copy",
+            Self::Encode { encoder, .. } => encoder,
+        }
+    }
+}
+
+/// What one ffmpeg run's frames are put through before they're due.
+#[derive(Default)]
+struct Intake {
+    /// A timestamp, and the file position it stands for.
+    origin: Option<(i64, f64)>,
+    previous_dts: Option<i64>,
+    /// Frames read from ffmpeg, per kind (video, audio).
+    queues: [VecDeque<Pending>; 2],
+    headers: HeaderCache,
 }
 
 /// Why one ffmpeg run ended.
@@ -201,6 +245,8 @@ struct Runner {
     child: Arc<Mutex<Option<Child>>>,
     /// Worked out once per stream: the bitrate and what drawing subtitles needs.
     extras: Extras,
+    /// ffmpeg runs so far (each frame says which it's from).
+    runs: AtomicU64,
 }
 
 /// Prepared once per stream, before ffmpeg first runs.
@@ -212,12 +258,14 @@ struct Extras {
     force_style: String,
     /// The video bitrate, kb/s.
     kbps: u32,
+    /// What the file's video is.
+    source: SourceVideo,
 }
 
 impl Runner {
     fn run(mut self) {
-        let encoders = match find_ffmpeg(&self.source.ffmpeg) {
-            Ok((path, found)) if !found.video.is_empty() => {
+        let available = match find_ffmpeg(&self.source.ffmpeg) {
+            Ok((path, found)) => {
                 self.source.ffmpeg = path;
                 if !found.opus {
                     self.source.audio = AudioChoice::Off;
@@ -228,38 +276,30 @@ impl Runner {
                     eprintln!("[mpvlink] this ffmpeg has no libass: sending subtitles as text");
                     let _ = self.events.send(PipelineEvent::TextSubtitlesUnsupported);
                 }
-                // mpv draws a separate subtitle file with the fonts attached
-                // to the video (common with anime releases); so must we.
-                if let Some(BurnIn::Text { file, index, ass, aspect, style, .. }) = &self.source.subtitles {
-                    if file.is_some() && !self.source.path.contains("://") {
-                        self.extras.fonts = FontsDir::extract(&self.source.ffmpeg, &self.source.path);
-                    }
-                    self.extras.force_style = if *ass {
-                        let file = file.as_deref().unwrap_or(&self.source.path);
-                        let header = ass_header(&self.source.ffmpeg, file, *index).unwrap_or_default();
-                        style.ass(&AssHeader::parse(&header))
-                    } else {
-                        style.plain_text(*aspect)
-                    };
-                }
-                self.extras.kbps = match self.source.bitrate {
-                    Bitrate::Kbps(k) => k,
-                    b => b.kbps(probe_source(&self.source.ffmpeg, &self.source.path, self.source.video_stream)),
-                };
                 found.video
             }
-            Ok(_) => return self.fail("This ffmpeg has no H.264 encoder.".into()),
             Err(e) => {
                 return self.fail(format!(
                     "couldn't run ffmpeg ({e}).\nInstall it, or set script-opts mpvlink-ffmpeg=/path/to/ffmpeg."
                 ));
             }
         };
-        let mut encoder = 0;
+        self.extras.source =
+            probe_source(&self.source.ffmpeg, &self.source.path, self.source.video_stream).unwrap_or_default();
+        let plans = self.plans(&available);
+        if plans.is_empty() {
+            return self.fail("This ffmpeg has no H.264 encoder.".into());
+        }
+        if plans.iter().any(|p| matches!(p, Video::Encode { .. })) {
+            self.prepare_subtitles();
+        }
+
+        let mut plan = 0;
         let mut start = (self.source.clock)().unwrap_or(0.0);
         let mut announced = false;
+        self.begin(plans[0], None);
         loop {
-            match self.encode_from(start, encoders[encoder], &mut announced) {
+            match self.encode_from(start, plans[plan], &mut announced) {
                 Ended::Stopped => return,
                 Ended::Restart(at) => start = at,
                 // Nothing from this position (e.g. a seek to the very end):
@@ -269,15 +309,92 @@ impl Runner {
                     None => return,
                 },
                 Ended::NoOutput(error) => {
-                    encoder += 1;
-                    if encoder == encoders.len() {
-                        let error = error.trim();
+                    let error = error.trim();
+                    eprintln!("[mpvlink] {} didn't work: {}", plans[plan].name(), if error.is_empty() { "no output" } else { error });
+                    plan += 1;
+                    if plan == plans.len() {
                         let detail = if error.is_empty() { "no output" } else { error };
                         return self.fail(format!("ffmpeg couldn't encode {}: {detail}", self.source.title));
                     }
+                    self.begin(plans[plan], Some(plans[plan - 1]));
                 }
             }
         }
+    }
+
+    /// The ways to make the video, in the order to try them: as asked
+    /// first, then H.264 encoders (which every viewer plays).
+    fn plans(&self, available: &[&'static str]) -> Vec<Video> {
+        let settings = &self.source.encoding;
+        let mut plans = Vec::new();
+        let encode = |plans: &mut Vec<Video>, codec| {
+            for encoder in encoding::candidates(available, codec, settings.encoder.as_deref()) {
+                plans.push(Video::Encode { codec, encoder });
+            }
+        };
+        match settings.format {
+            // Drawn-in subtitles need encoding (the plugin sends them as
+            // tracks when copying, so this is only a backstop).
+            Format::Copy => match self.extras.source.codec {
+                Some(codec) if self.source.subtitles.is_none() => plans.push(Video::Copy(codec)),
+                Some(_) => self.notice("Subtitles are drawn in, so the video is encoded (H.264).".into()),
+                None => self.notice("This file's video can't be sent as is (it isn't H.264, H.265 or AV1): encoding it as H.264.".into()),
+            },
+            Format::Encode(codec) => {
+                encode(&mut plans, codec);
+                if plans.is_empty() && codec != VideoCodec::H264 {
+                    self.notice(format!("This ffmpeg has no {} encoder: streaming H.264.", codec.name()));
+                }
+            }
+        }
+        if settings.format != Format::Encode(VideoCodec::H264) {
+            encode(&mut plans, VideoCodec::H264);
+        }
+        plans
+    }
+
+    /// Start making the video with `plan` (after `previous` didn't work).
+    fn begin(&mut self, plan: Video, previous: Option<Video>) {
+        if let Some(previous) = previous
+            && previous.codec() != plan.codec()
+        {
+            let what = match previous {
+                Video::Copy(_) => "Sending the video as is didn't work".to_string(),
+                Video::Encode { codec, .. } => format!("{} encoding didn't work", codec.name()),
+            };
+            self.notice(format!("{what}: streaming {} instead.", plan.codec().name()));
+        }
+        self.extras.kbps = match plan {
+            Video::Copy(_) => self.extras.source.kbps.round() as u32,
+            Video::Encode { .. } => match self.source.bitrate {
+                Bitrate::Kbps(k) => k,
+                b => b.kbps(Some(&self.extras.source), self.source.encoding.max_size()),
+            },
+        };
+        let _ = self.events.send(PipelineEvent::Codec(plan.codec()));
+    }
+
+    /// What drawing subtitles needs: fonts, and mpv's style overrides.
+    fn prepare_subtitles(&mut self) {
+        // mpv draws a separate subtitle file with the fonts attached
+        // to the video (common with anime releases); so must we.
+        if let Some(BurnIn::Text { file, index, ass, aspect, style, .. }) = &self.source.subtitles {
+            if file.is_some() && !self.source.path.contains("://") {
+                self.extras.fonts = FontsDir::extract(&self.source.ffmpeg, &self.source.path);
+            }
+            self.extras.force_style = if *ass {
+                let file = file.as_deref().unwrap_or(&self.source.path);
+                let header = ass_header(&self.source.ffmpeg, file, *index).unwrap_or_default();
+                style.ass(&AssHeader::parse(&header))
+            } else {
+                style.plain_text(*aspect)
+            };
+        }
+    }
+
+    fn notice(&self, message: String) {
+        eprintln!("[mpvlink] {message}");
+        let _ = self.events.send(PipelineEvent::Notice(message));
     }
 
     /// Block until mpv seeks; its new position, or None if stopped.
@@ -301,8 +418,8 @@ impl Runner {
     }
 
     /// Run ffmpeg from `start` seconds and pace its frames to mpv's clock.
-    fn encode_from(&self, start: f64, encoder: &str, announced: &mut bool) -> Ended {
-        let mut command = ffmpeg_command(&self.source, start, encoder, &self.extras);
+    fn encode_from(&self, start: f64, video: Video, announced: &mut bool) -> Ended {
+        let mut command = ffmpeg_command(&self.source, start, video, &self.extras);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => return Ended::NoOutput(e.to_string()),
@@ -326,7 +443,7 @@ impl Runner {
         let (tx, rx) = sync_channel(LOOKAHEAD_FRAMES);
         let reader = stdout.map(|stdout| std::thread::spawn(move || read_frames(stdout, tx)));
 
-        let ended = self.pace(start, &rx, encoder, announced);
+        let ended = self.pace(start, &rx, video, announced);
 
         self.kill_child();
         drop(rx); // unblocks the reader if it's waiting to hand over a frame
@@ -352,7 +469,7 @@ impl Runner {
     /// Send frames as playback reaches them. A thread of its own reads
     /// mpv's position into a [`SmoothClock`]: reading it waits on mpv, which
     /// may be busy, and frames shouldn't go out late because of that.
-    fn pace(&self, start: f64, rx: &Receiver<TsFrame>, encoder: &str, announced: &mut bool) -> Ended {
+    fn pace(&self, start: f64, rx: &Receiver<TsFrame>, video: Video, announced: &mut bool) -> Ended {
         crate::jitter::timing_critical();
         let clock = Mutex::new(SmoothClock::default());
         let done = AtomicBool::new(false);
@@ -365,7 +482,7 @@ impl Runner {
                     std::thread::sleep(CLOCK_POLL);
                 }
             });
-            let ended = self.pace_frames(start, rx, encoder, announced, &clock);
+            let ended = self.pace_frames(start, rx, video, announced, &clock);
             done.store(true, Ordering::Relaxed);
             ended
         })
@@ -375,23 +492,30 @@ impl Runner {
         &self,
         start: f64,
         rx: &Receiver<TsFrame>,
-        encoder: &str,
+        video: Video,
         announced: &mut bool,
         clock: &Mutex<SmoothClock>,
     ) -> Ended {
         let mut seeks = self.source.seeks.load(Ordering::SeqCst);
-        // Timestamp of the first frame, which is at `start` in the file.
-        let mut base: Option<i64> = None;
-        let mut previous_video: Option<i64> = None;
+        let mut intake = Intake::default();
+        let run = self.runs.fetch_add(1, Ordering::Relaxed) as u32;
+        // Where the next video frame's timestamp is (on mpv's clock): the
+        // timestamps follow when frames go out.
+        let mut stamp: Option<f64> = None;
+        // Copied video keeps the file's timestamps (-copyts): they count
+        // from the file's start. Encoded video's first frame is at `start`.
+        if let Video::Copy(_) = video {
+            intake.origin = Some(((self.extras.source.start * 90_000.0).round() as i64, 0.0));
+        }
         let mut position = start; // file position of the last frame sent
         let mut finished = false;
         // Behind schedule: dropping video until a keyframe to resume from.
         let mut skipping = false;
         let mut meter = SendMeter::default();
-        // Frames read from ffmpeg, per kind. ffmpeg's output has audio ahead
-        // of video (the video encoder holds frames back), so each kind waits
-        // in its own queue and whichever is due first goes first.
-        let mut queues: [VecDeque<Pending>; 2] = Default::default();
+        // Frames read from ffmpeg wait in `intake.queues`, per kind. ffmpeg's
+        // output has audio ahead of video (the video encoder holds frames
+        // back), so each kind waits in its own queue and whichever is due
+        // first goes first.
 
         loop {
             if self.stopped() {
@@ -400,14 +524,15 @@ impl Runner {
             // Take what ffmpeg has produced, up to a limit (beyond it, ffmpeg
             // waits: that's what keeps it from running far ahead).
             let room = |queues: &[VecDeque<Pending>; 2]| queues.iter().map(VecDeque::len).sum::<usize>() < MAX_PENDING;
-            while !finished && room(&queues) {
+            while !finished && room(&intake.queues) {
                 match rx.try_recv() {
-                    Ok(frame) => self.queue_frame(frame, start, &mut base, &mut previous_video, &mut queues, encoder, announced),
+                    Ok(frame) => self.queue_frame(frame, start, &mut intake, video, announced),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => finished = true,
                 }
             }
-            let next = queues
+            let next = intake
+                .queues
                 .iter()
                 .enumerate()
                 .filter_map(|(i, q)| q.front().map(|f| (i, f.at)))
@@ -423,7 +548,7 @@ impl Runner {
             };
 
             let Some(kind) = next else {
-                if finished && base.is_none() {
+                if finished && !*announced {
                     return Ended::NoOutput(String::new());
                 }
                 // Waiting on ffmpeg (or at the end): still follow seeks.
@@ -433,20 +558,20 @@ impl Runner {
                 if finished {
                     std::thread::sleep(POLL * 5);
                 } else if let Ok(frame) = rx.recv_timeout(POLL) {
-                    self.queue_frame(frame, start, &mut base, &mut previous_video, &mut queues, encoder, announced);
+                    self.queue_frame(frame, start, &mut intake, video, announced);
                 }
                 continue;
             };
-            let frame = queues[kind].front().expect("picked a non-empty queue");
+            let frame = intake.queues[kind].front().expect("picked a non-empty queue");
 
             let seeked = self.source.seeks.load(Ordering::SeqCst);
             if seeked != seeks {
                 seeks = seeked;
-                if (frame.file_time - now).abs() > SEEK_TOLERANCE {
+                if (frame.at - now).abs() > SEEK_TOLERANCE.max(Self::lead(frame)) {
                     return Ended::Restart(now);
                 }
             }
-            if frame.file_time - now > MAX_DRIFT {
+            if frame.at - now > MAX_DRIFT {
                 return Ended::Restart(now); // playback went back
             }
             // Video behind: drop frames until a keyframe to resume from
@@ -463,17 +588,17 @@ impl Runner {
                 // Wait for it, but keep reading: a frame of the other kind
                 // that's due sooner may arrive meanwhile.
                 let wait = Duration::from_secs_f64(frame.at - now).min(POLL * 2);
-                if !finished && room(&queues) {
+                if !finished && room(&intake.queues) {
                     if let Ok(frame) = rx.recv_timeout(wait) {
-                        self.queue_frame(frame, start, &mut base, &mut previous_video, &mut queues, encoder, announced);
+                        self.queue_frame(frame, start, &mut intake, video, announced);
                     }
                 } else {
                     std::thread::sleep(wait);
                 }
                 continue;
             }
-            let frame = queues[kind].pop_front().expect("non-empty");
-            position = frame.file_time;
+            let frame = intake.queues[kind].pop_front().expect("non-empty");
+            position = frame.position.decoded;
             if frame.audio {
                 if now - frame.at <= AUDIO_MAX_LATE {
                     let _ = self.frames.send(Frame::audio(&frame.data, frame.duration));
@@ -483,18 +608,32 @@ impl Runner {
                 // it's the time until the next frame where that's known.
                 // Timestamps advance in real time (viewers time frames by
                 // them), so at 2x speed a frame lasts half as long.
-                let duration = match queues[kind].front() {
-                    Some(next) if next.file_time > frame.file_time && next.file_time - frame.file_time < 1.0 => {
-                        Duration::from_secs_f64(next.file_time - frame.file_time)
-                    }
-                    _ => frame.duration,
+                // Until the next frame goes: when it's due, or right away if
+                // it's late too (a burst). Timestamps then follow when frames
+                // are sent, which is what viewers time them by.
+                let this = *stamp.get_or_insert(now);
+                let next = intake.queues[kind].front().map(|next| next.at);
+                let duration = match next {
+                    Some(next) if next > frame.at && next - frame.at < 1.0 => (next.max(now) - this).max(BURST_GAP),
+                    _ => frame.duration.as_secs_f64(),
                 };
-                let duration = duration.div_f64(speed);
+                stamp = Some(this + duration);
+                let duration = Duration::from_secs_f64(duration).div_f64(speed);
+                let mut position = Position { run, ..frame.position };
+                if now - frame.at > BURST_LATE {
+                    // The gap to the next frame is squeezed: so is the time
+                    // to when each is shown, so frames shown out of decode
+                    // order (B-frames) keep their order.
+                    let gap = frame.duration.as_secs_f64().max(BURST_GAP);
+                    let squeeze = (duration.as_secs_f64() / gap).min(1.0);
+                    position.shown = position.decoded + (position.shown - position.decoded) * squeeze;
+                }
                 meter.sent(duration);
                 crate::telemetry::frame_sent(frame.data.len(), meter.last_spread_ms());
                 // Tagged with its place in the file: viewers can play on the
                 // file's timeline (see stream::VideoFormat).
-                let _ = self.frames.send(Frame::video_at(&frame.data, frame.keyframe, duration, frame.file_time));
+                let codec = video.codec();
+                let _ = self.frames.send(Frame::video(codec, &frame.data, frame.keyframe, duration, Some(position)));
                 if let Some(report) = meter.report() {
                     eprintln!("[mpvlink] sending: {report}");
                 }
@@ -503,34 +642,36 @@ impl Runner {
     }
 
     /// Work out when a frame from ffmpeg is due and queue it by kind.
-    #[allow(clippy::too_many_arguments)]
-    fn queue_frame(
-        &self,
-        frame: TsFrame,
-        start: f64,
-        base: &mut Option<i64>,
-        previous_video: &mut Option<i64>,
-        queues: &mut [VecDeque<Pending>; 2],
-        encoder: &str,
-        announced: &mut bool,
-    ) {
+    fn queue_frame(&self, frame: TsFrame, start: f64, intake: &mut Intake, video: Video, announced: &mut bool) {
         if !*announced {
             *announced = true;
-            let _ = self.events.send(PipelineEvent::Started { encoder: encoder.to_string(), kbps: self.extras.kbps });
+            let (encoder, codec) = (video.name().to_string(), video.codec());
+            let _ = self.events.send(PipelineEvent::Started { encoder, kbps: self.extras.kbps, codec });
         }
-        let base = *base.get_or_insert(frame.pts);
-        let file_time = start + (frame.pts - base) as f64 / 90_000.0;
+        let (origin, at) = *intake.origin.get_or_insert((frame.pts, start));
+        let time = |ts: i64| at + (ts - origin) as f64 / 90_000.0;
+        let position = Position { shown: time(frame.pts), decoded: time(frame.dts), run: 0 };
         let audio = frame.kind == Kind::Audio;
-        let (at, duration) = if audio {
+        let (due, duration) = if audio {
             let samples = opus_samples(&frame.data).unwrap_or(960);
-            (file_time - AUDIO_LEAD, Duration::from_secs_f64(f64::from(samples) / 48_000.0))
+            (position.shown - AUDIO_LEAD, Duration::from_secs_f64(f64::from(samples) / 48_000.0))
         } else {
-            let d = previous_video.map(|p| ((frame.pts - p) as f64 / 90_000.0).clamp(0.001, 1.0)).unwrap_or(0.033);
-            *previous_video = Some(frame.pts);
-            (file_time, Duration::from_secs_f64(d))
+            let d = intake.previous_dts.map(|p| ((frame.dts - p) as f64 / 90_000.0).clamp(0.001, 1.0)).unwrap_or(0.033);
+            intake.previous_dts = Some(frame.dts);
+            (position.decoded, Duration::from_secs_f64(d))
         };
-        let keyframe = !audio && is_keyframe(&frame.data);
-        queues[usize::from(audio)].push_back(Pending { data: frame.data, audio, keyframe, file_time, at, duration });
+        let codec = video.codec();
+        let keyframe = !audio && codec.is_keyframe(&frame.data);
+        let data = bytes::Bytes::from(frame.data);
+        // A viewer can only start at a keyframe that has the headers.
+        let data = if audio { data } else { intake.headers.complete(codec, data, keyframe) };
+        intake.queues[usize::from(audio)].push_back(Pending { data, audio, keyframe, position, at: due, duration });
+    }
+
+    /// How far ahead of being shown a frame is sent (B-frames: decoded
+    /// before frames shown earlier).
+    fn lead(frame: &Pending) -> f64 {
+        (frame.position.shown - frame.position.decoded).max(0.0)
     }
 
     /// While no frame is due: restart if mpv seeked away from `position`, or
@@ -567,19 +708,27 @@ fn read_frames(mut stdout: impl Read, tx: SyncSender<TsFrame>) {
     }
 }
 
-fn ffmpeg_command(source: &StreamSource, start: f64, encoder: &str, extras: &Extras) -> Command {
+fn ffmpeg_command(source: &StreamSource, start: f64, video_out: Video, extras: &Extras) -> Command {
     let mut c = Command::new(&source.ffmpeg);
     c.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    let copy = matches!(video_out, Video::Copy(_));
+    if copy {
+        // Keep the file's timestamps: copying starts at the keyframe
+        // before `start`, and these say where each frame really is.
+        c.arg("-copyts");
+    }
     if start > 0.0 {
         // Before -i: a fast seek that still starts exactly at `start`.
         c.args(["-ss", &format!("{start:.3}")]);
     }
     let video = source.video_stream.map_or_else(|| "0:v:0".to_string(), |i| format!("0:{i}"));
     c.args(["-i", &source.path]);
-    // At most 1080p, 8-bit 4:2:0 (what every H.264 decoder handles).
-    let scale = "scale=w='min(iw,1920)':h='min(ih,1080)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p";
+    // Sized, paced and in a pixel format for sending.
+    let settings = &source.encoding;
+    let scale = encoding::video_filter(settings.max_height, settings.max_fps, extras.source.fps);
     // Subtitles are drawn at the source resolution, then scaled with the picture.
     let graph = match &source.subtitles {
+        _ if copy => None,
         None => None,
         Some(BurnIn::Image { file, stream, delay, style }) => {
             // The subtitles get their own input: a seek skips subtitles that
@@ -645,7 +794,8 @@ fn ffmpeg_command(source: &StreamSource, start: f64, encoder: &str, extras: &Ext
     };
     match graph {
         Some(graph) => c.args(["-filter_complex", &graph, "-map", "[v]"]),
-        None => c.args(["-map", &video, "-vf", scale]),
+        None if copy => c.args(["-map", &video]),
+        None => c.args(["-map", &video, "-vf", &scale]),
     };
     let audio = match source.audio {
         AudioChoice::Off => None,
@@ -659,20 +809,10 @@ fn ffmpeg_command(source: &StreamSource, start: f64, encoder: &str, extras: &Ext
         None => c.arg("-an"),
     };
     c.args(["-sn", "-dn"]);
-    let kbps = extras.kbps;
-    let (rate, buffer) = (format!("{kbps}k"), format!("{}k", kbps / 2));
-    c.args(["-c:v", encoder]);
-    match encoder {
-        "h264_videotoolbox" => c.args(["-realtime", "1", "-b:v", &rate]),
-        "h264_nvenc" => c.args(["-preset", "p4", "-tune", "ll", "-forced-idr", "1", "-b:v", &rate, "-maxrate", &rate, "-bufsize", &buffer]),
-        "h264_qsv" => c.args(["-preset", "veryfast", "-forced_idr", "1", "-b:v", &rate, "-maxrate", &rate]),
-        "libx264" => c.args(["-preset", "veryfast", "-tune", "zerolatency", "-b:v", &rate, "-maxrate", &rate, "-bufsize", &buffer]),
-        _ => c.args(["-b:v", &rate]),
+    match video_out {
+        Video::Copy(_) => c.args(["-c:v", "copy"]),
+        Video::Encode { encoder, .. } => c.args(encoding::encoder_args(encoder, extras.kbps, settings.speed, settings.keyframe_secs)),
     };
-    // No B-frames (no reordering delay); a keyframe every second (where new
-    // viewers can start, and where a viewer recovers after packet loss), and
-    // only those.
-    c.args(["-bf", "0", "-g", "600", "-force_key_frames", "expr:gte(t,n_forced*1)"]);
     // One PES per audio packet, so audio arrives evenly rather than in bursts.
     c.args(["-f", "mpegts", "-muxdelay", "0", "-muxpreload", "0", "-pes_payload_size", "0", "pipe:1"]);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -684,7 +824,7 @@ fn ffmpeg_command(source: &StreamSource, start: f64, encoder: &str, extras: &Ext
 /// short explanation of why there isn't a usable one. Runs ffmpeg once.
 pub fn locate(configured: &str) -> Result<String, String> {
     match find_ffmpeg(configured) {
-        Ok((path, found)) if !found.video.is_empty() => Ok(on_path(&path).unwrap_or(path)),
+        Ok((path, found)) if found.has(VideoCodec::H264) => Ok(on_path(&path).unwrap_or(path)),
         Ok((path, _)) => Err(format!("{path} has no H.264 encoder.")),
         Err(_) if configured == "ffmpeg" => Err("No ffmpeg found.".into()),
         Err(e) => Err(format!("Couldn't run it ({e}).")),
@@ -706,7 +846,7 @@ fn on_path(name: &str) -> Option<String> {
 /// Find a working ffmpeg: `configured`, or when that's the plain default
 /// "ffmpeg", also the usual install locations (mpv started from the macOS
 /// Dock or Finder doesn't get Homebrew's directory on its PATH). Returns its
-/// path and H.264 encoders.
+/// path and encoders.
 fn find_ffmpeg(configured: &str) -> std::io::Result<(String, Encoders)> {
     let fallbacks: &[&str] = if configured == "ffmpeg" { &["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] } else { &[] };
     let mut first_error = None;
@@ -721,13 +861,25 @@ fn find_ffmpeg(configured: &str) -> std::io::Result<(String, Encoders)> {
     Err(first_error.expect("tried at least one"))
 }
 
+/// The video encoders (of [`encoding::ENCODERS`]) the ffmpeg that
+/// `configured` finds has; empty if there's none.
+pub fn video_encoders(configured: &str) -> Vec<&'static str> {
+    find_ffmpeg(configured).map(|(_, found)| found.video).unwrap_or_default()
+}
+
 struct Encoders {
-    /// H.264 encoders from [`ENCODERS`], best first.
+    /// Video encoders from [`encoding::ENCODERS`], best first.
     video: Vec<&'static str>,
     /// libopus, for audio.
     opus: bool,
     /// The `subtitles` filter (libass), for text subtitles.
     libass: bool,
+}
+
+impl Encoders {
+    fn has(&self, codec: VideoCodec) -> bool {
+        self.video.iter().any(|e| encoding::encoder(e).is_some_and(|e| e.codec == codec))
+    }
 }
 
 /// The encoders this ffmpeg has.
@@ -741,7 +893,7 @@ fn available_encoders(ffmpeg: &str) -> std::io::Result<Encoders> {
     let (encoders, filters) = (list("-encoders")?, list("-filters")?);
     let has = |listing: &str, name: &str| listing.split_whitespace().any(|word| word == name);
     Ok(Encoders {
-        video: ENCODERS.iter().copied().filter(|e| has(&encoders, e)).collect(),
+        video: encoding::ENCODERS.iter().map(|e| e.name).filter(|e| has(&encoders, e)).collect(),
         opus: has(&encoders, "libopus"),
         libass: has(&filters, "subtitles"),
     })
@@ -861,14 +1013,24 @@ mod tests {
             tracks_for_viewers: false,
             ffmpeg: "ffmpeg".into(),
             bitrate: Bitrate::Kbps(1000),
+            encoding: Encoding::default(),
             clock: Arc::new(|| None),
             speed: Arc::new(|| None),
             seeks: Arc::default(),
         }
     }
 
+    const X264: Video = Video::Encode { codec: VideoCodec::H264, encoder: "libx264" };
+
     fn args(source: &StreamSource, start: f64) -> Vec<String> {
-        ffmpeg_command(source, start, "libx264", &Extras { kbps: 1000, ..Extras::default() }).get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        args_for(source, start, X264)
+    }
+
+    fn args_for(source: &StreamSource, start: f64, video: Video) -> Vec<String> {
+        ffmpeg_command(source, start, video, &Extras { kbps: 1000, ..Extras::default() })
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
     }
 
     fn graph(args: &[String]) -> &str {
@@ -931,8 +1093,8 @@ mod tests {
     #[test]
     fn text_style_overrides_are_escaped() {
         let text = BurnIn::Text { file: None, index: 0, shift: 0.0, ass: false, aspect: 1.0, style: SubStyle::default() };
-        let extras = Extras { fonts: None, force_style: "FontName=Foo: Bar,MarginV=3".into(), kbps: 1000 };
-        let args: Vec<String> = ffmpeg_command(&source(Some(text)), 0.0, "libx264", &extras)
+        let extras = Extras { force_style: "FontName=Foo: Bar,MarginV=3".into(), kbps: 1000, ..Extras::default() };
+        let args: Vec<String> = ffmpeg_command(&source(Some(text)), 0.0, X264, &extras)
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
@@ -943,5 +1105,28 @@ mod tests {
     fn no_subtitles_no_graph() {
         let args = args(&source(None), 0.0);
         assert!(!args.iter().any(|a| a == "-filter_complex"));
+        assert!(args.windows(2).any(|w| w[0] == "-vf" && w[1].starts_with("scale=w='min(iw,1920)'")), "1080p at most by default");
+    }
+
+    #[test]
+    fn copying_keeps_the_files_video_and_timestamps() {
+        let image = BurnIn::Image { file: None, stream: 3, delay: 0.0, style: SubStyle::default() };
+        let args = args_for(&source(Some(image)), 30.0, Video::Copy(VideoCodec::H265));
+        let joined = args.join(" ");
+        assert!(joined.contains("-copyts"));
+        assert!(joined.contains("-map 0:v:0 ") && joined.contains("-c:v copy"));
+        assert!(!joined.contains("-vf") && !joined.contains("-filter_complex") && !joined.contains("-force_key_frames"));
+    }
+
+    #[test]
+    fn encoding_settings_reach_ffmpeg() {
+        let mut s = source(None);
+        s.encoding = Encoding { max_height: Some(720), max_fps: Some(30), keyframe_secs: 2.0, ..Encoding::default() };
+        let extras = Extras { kbps: 3000, source: SourceVideo { fps: Some(59.94), ..Default::default() }, ..Extras::default() };
+        let video = Video::Encode { codec: VideoCodec::Av1, encoder: "libsvtav1" };
+        let args: Vec<String> = ffmpeg_command(&s, 0.0, video, &extras).get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let joined = args.join(" ");
+        assert!(joined.contains("-vf fps=30,scale=w='min(iw,1280)':h='min(ih,720)'"));
+        assert!(joined.contains("-c:v libsvtav1") && joined.contains("-b:v 3000k") && joined.contains("n_forced*2)"));
     }
 }

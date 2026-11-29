@@ -102,17 +102,19 @@ fn now_watching(t: &Tracking) -> Vec<Line> {
         ListState::SignedOut => ("AniList: not signed in".to_string(), TEXT_FAINT),
         ListState::Matching => ("AniList: looking it up…".to_string(), TEXT_MUTED),
         ListState::Unmatched => (format!("AniList: not matched · {PICK_KEY} to pick"), WARNING),
-        ListState::Counting => (
-            format!("counts at 80% · now {:.0}%, watched {:.0}%", pct(t.position), pct(t.watched)),
-            TEXT_MUTED,
-        ),
+        ListState::Counting => ("counts at 80%".to_string(), TEXT_MUTED),
         ListState::Sending => ("AniList: updating…".to_string(), TEXT_MUTED),
         ListState::Updated => ("AniList: updated ✓".to_string(), TEXT_MUTED),
         ListState::UpToDate => ("AniList: already on your list".to_string(), TEXT_MUTED),
         ListState::Queued => ("AniList: update queued, will retry".to_string(), WARNING),
         ListState::Failed => ("AniList: update refused".to_string(), WARNING),
     };
-    vec![(t.title.clone(), TEXT), (format!("{episode}{state}"), color)]
+    let mut lines = vec![(t.title.clone(), TEXT), (format!("{episode}{state}"), color)];
+    // On a line of its own: next to the rest it can run past the panel.
+    if t.state == ListState::Counting {
+        lines.push((format!("now {:.0}%, watched {:.0}%", pct(t.position), pct(t.watched)), TEXT_MUTED));
+    }
+    lines
 }
 
 fn ms(seconds: f64) -> String {
@@ -342,7 +344,8 @@ mod tests {
         };
         let out = render(&Telemetry::default(), Some(&tracking), 1280.0, 720.0);
         assert!(out.data.contains("Assassination Classroom Second Season"));
-        assert!(out.data.contains("Ep 14/25 · counts at 80% · now 42%, watched 30%"));
+        assert!(out.data.contains("Ep 14/25 · counts at 80%"));
+        assert!(out.data.contains("now 42%, watched 30%"));
         let queued = Tracking { state: ListState::Queued, ..tracking };
         assert!(render(&Telemetry::default(), Some(&queued), 1280.0, 720.0).data.contains("queued"));
     }

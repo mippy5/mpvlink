@@ -1,8 +1,8 @@
 //! Just enough MPEG-TS to read ffmpeg's output: the video stream's frames
-//! (one PES packet each), the Opus audio stream's packets, and their
-//! presentation timestamps.
+//! (one PES packet each; H.264, H.265 or AV1), the Opus audio stream's
+//! packets, and their timestamps.
 //!
-//! ffmpeg writes raw H.264 without timestamps, so the stream is wrapped in
+//! ffmpeg writes raw video without timestamps, so the stream is wrapped in
 //! MPEG-TS instead: that's how each frame's position in the file gets here,
 //! which is what keeps the stream in step with mpv's playback.
 
@@ -17,11 +17,14 @@ pub enum Kind {
     Audio,
 }
 
-/// A frame and its timestamp in 90 kHz units.
+/// A frame and its timestamps in 90 kHz units: when it's shown, and when
+/// it's decoded (earlier for frames sent ahead of ones that come before
+/// them, as with B-frames; otherwise the same).
 #[derive(Debug, PartialEq, Eq)]
 pub struct TsFrame {
     pub kind: Kind,
     pub pts: i64,
+    pub dts: i64,
     pub data: Vec<u8>,
 }
 
@@ -29,11 +32,13 @@ pub struct TsFrame {
 #[derive(Default)]
 struct Stream {
     pid: Option<u16>,
-    /// The PES being collected, and its timestamp.
+    /// The PES being collected, and its timestamps.
     pes: Vec<u8>,
     pts: Option<i64>,
-    /// Last timestamp, for unwrapping the 33-bit counter.
+    dts: Option<i64>,
+    /// Last timestamps, for unwrapping the 33-bit counters.
     last_pts: Option<i64>,
+    last_dts: Option<i64>,
 }
 
 #[derive(Default)]
@@ -119,6 +124,9 @@ impl TsDemuxer {
             if flags & 0x80 != 0 && payload.len() >= 14 {
                 stream.pts = Some(unwrap(&mut stream.last_pts, parse_timestamp(&payload[9..14])));
             }
+            if flags & 0xC0 == 0xC0 && payload.len() >= 19 {
+                stream.dts = Some(unwrap(&mut stream.last_dts, parse_timestamp(&payload[14..19])));
+            }
             if header_end <= payload.len() {
                 stream.pes.extend_from_slice(&payload[header_end..]);
             }
@@ -136,18 +144,20 @@ impl TsDemuxer {
 /// A finished PES: a video frame, or one or more Opus packets.
 fn emit(kind: Kind, stream: &mut Stream, out: &mut Vec<TsFrame>) {
     let data = std::mem::take(&mut stream.pes);
+    let dts = stream.dts.take();
     let Some(pts) = stream.pts.take() else { return };
+    let dts = dts.unwrap_or(pts);
     if data.is_empty() {
         return;
     }
     match kind {
-        Kind::Video => out.push(TsFrame { kind, pts, data }),
+        Kind::Video => out.push(TsFrame { kind, pts, dts, data }),
         Kind::Audio => {
             // Later packets in the same PES follow on from the first.
             let mut pts = pts;
             for packet in opus_packets(&data) {
                 let duration = opus_samples(packet).unwrap_or(960) as i64 * 90_000 / 48_000;
-                out.push(TsFrame { kind, pts, data: packet.to_vec() });
+                out.push(TsFrame { kind, pts, dts: pts, data: packet.to_vec() });
                 pts += duration;
             }
         }
@@ -282,9 +292,30 @@ mod tests {
         }
         assert_eq!(out.len(), 2, "the last frame waits for the next one or finish");
         demux.finish(&mut out);
-        assert_eq!(out[0], TsFrame { kind: Kind::Video, pts: 3000, data: b"\0\0\0\x01\x65first".to_vec() });
-        assert_eq!(out[1], TsFrame { kind: Kind::Video, pts: 6000, data: big });
+        assert_eq!(out[0], TsFrame { kind: Kind::Video, pts: 3000, dts: 3000, data: b"\0\0\0\x01\x65first".to_vec() });
+        assert_eq!(out[1], TsFrame { kind: Kind::Video, pts: 6000, dts: 6000, data: big });
         assert_eq!(out[2].pts, 9000);
+    }
+
+    #[test]
+    fn reads_decode_timestamps() {
+        // A PES with both: PTS 9000, DTS 6000 (a frame shown after the next one).
+        let mut pes = vec![0, 0, 1, 0xE0, 0, 0, 0x80, 0xC0, 10];
+        let mut pts = encode_timestamp(9000);
+        pts[0] = (pts[0] & 0x0F) | 0x30;
+        let mut dts = encode_timestamp(6000);
+        dts[0] = (dts[0] & 0x0F) | 0x10;
+        pes.extend(pts);
+        pes.extend(dts);
+        pes.extend(b"frame");
+        let mut p = vec![SYNC, 0x41, 0x00, 0x30, (184 - 1 - pes.len()) as u8, 0];
+        p.extend(std::iter::repeat_n(0xFF, 184 - 2 - pes.len()));
+        p.extend(&pes);
+        let mut demux = TsDemuxer::new();
+        let mut out = Vec::new();
+        demux.push(&p, &mut out);
+        demux.finish(&mut out);
+        assert_eq!((out[0].pts, out[0].dts), (9000, 6000));
     }
 
     #[test]

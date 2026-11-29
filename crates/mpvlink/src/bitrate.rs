@@ -4,6 +4,7 @@
 //! Written as text the same way in the saved settings and in --script-opts:
 //! `6000` (kb/s), `source`, or `1.5x` (times the source).
 
+use mpvlink_rtc::codec::VideoCodec;
 use std::fmt;
 
 /// Kilobits per second when nothing is set.
@@ -14,8 +15,6 @@ pub const KBPS_RANGE: (u32, u32) = (100, 100_000);
 pub const TIMES_RANGE: (f64, f64) = (0.1, 10.0);
 /// What a source-based bitrate is kept within, kb/s.
 const SOURCE_CLAMP: (f64, f64) = (500.0, 50_000.0);
-/// The largest size streams are sent at (bigger videos are scaled down).
-const MAX_SIZE: (f64, f64) = (1920.0, 1080.0);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Bitrate {
@@ -46,13 +45,14 @@ impl Bitrate {
     }
 
     /// The kb/s to encode at, given the source video's bitrate and size
-    /// (from [`probe_source`]); None when that's unknown.
-    pub fn kbps(self, source: Option<SourceVideo>) -> u32 {
+    /// (from [`probe_source`]; None when that's unknown), and the largest
+    /// size sent (bigger videos are scaled down).
+    pub fn kbps(self, source: Option<&SourceVideo>, max_size: Option<(f64, f64)>) -> u32 {
         match self {
             Self::Kbps(k) => k,
             Self::Times(times) => match source {
-                Some(s) => (s.sent_kbps() * times).clamp(SOURCE_CLAMP.0, SOURCE_CLAMP.1).round() as u32,
-                None => DEFAULT_KBPS,
+                Some(s) if s.kbps > 0.0 => (s.sent_kbps(max_size) * times).clamp(SOURCE_CLAMP.0, SOURCE_CLAMP.1).round() as u32,
+                _ => DEFAULT_KBPS,
             },
         }
     }
@@ -93,20 +93,29 @@ pub fn trim_number(n: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// The bitrate and size of the video being streamed.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// What the video being streamed is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SourceVideo {
+    /// Its bitrate (0: unknown).
     pub kbps: f64,
     /// Width and height, if known.
     pub size: Option<(f64, f64)>,
+    /// Its codec, if one a stream can carry as is.
+    pub codec: Option<VideoCodec>,
+    /// Frames per second, if known.
+    pub fps: Option<f64>,
+    /// When the file's timeline starts (its first timestamp), seconds.
+    pub start: f64,
 }
 
 impl SourceVideo {
-    /// The source bitrate for the size we send: a video bigger than 1080p is
-    /// scaled down, and needs proportionally fewer bits.
-    fn sent_kbps(&self) -> f64 {
-        let Some((w, h)) = self.size.filter(|(w, h)| *w > 0.0 && *h > 0.0) else { return self.kbps };
-        let scale = (MAX_SIZE.0 / w).min(MAX_SIZE.1 / h).min(1.0);
+    /// The source bitrate for the size we send: a video bigger than
+    /// `max_size` is scaled down, and needs proportionally fewer bits.
+    fn sent_kbps(&self, max_size: Option<(f64, f64)>) -> f64 {
+        let (Some((w, h)), Some((max_w, max_h))) = (self.size.filter(|(w, h)| *w > 0.0 && *h > 0.0), max_size) else {
+            return self.kbps;
+        };
+        let scale = (max_w / w).min(max_h / h).min(1.0);
         self.kbps * scale * scale
     }
 }
@@ -117,12 +126,15 @@ impl SourceVideo {
 /// video stream to look at; None means the first.
 pub fn probe_source(info: &str, stream: Option<i64>) -> Option<SourceVideo> {
     let mut total = None;
+    let mut start = 0.0;
     let mut found: Option<SourceVideo> = None;
     let mut in_target = false;
     for line in info.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("Duration:") {
             total = rest.split("bitrate:").nth(1).and_then(|b| b.trim().strip_suffix("kb/s")?.trim().parse::<f64>().ok());
+            let first = rest.split("start:").nth(1).and_then(|s| s.split(',').next()?.trim().parse::<f64>().ok());
+            start = first.unwrap_or(0.0);
         } else if let Some(rest) = t.strip_prefix("Stream #") {
             if found.is_some() {
                 in_target = false;
@@ -140,7 +152,12 @@ pub fn probe_source(info: &str, stream: Option<i64>) -> Option<SourceVideo> {
                     let (w, h) = p.split_whitespace().next()?.split_once('x')?;
                     Some((w.parse().ok()?, h.parse().ok()?))
                 });
-                found = Some(SourceVideo { kbps: kbps.unwrap_or(0.0), size });
+                // "23.98 fps (default)"
+                let fps = pieces.iter().find_map(|p| p.trim().split_once(" fps").and_then(|(n, _)| n.trim().parse().ok()));
+                // "Video: hevc (Main 10), …"
+                let codec = rest.split(": Video: ").nth(1).and_then(|v| v.split([' ', ',']).next());
+                let codec = VideoCodec::ALL.into_iter().find(|c| Some(c.ffmpeg_name()) == codec);
+                found = Some(SourceVideo { kbps: kbps.unwrap_or(0.0), size, codec, fps, start: 0.0 });
             }
         } else if in_target
             && let Some((key, value)) = t.split_once(':')
@@ -151,11 +168,12 @@ pub fn probe_source(info: &str, stream: Option<i64>) -> Option<SourceVideo> {
             f.kbps = v / 1000.0;
         }
     }
-    let mut video = found.unwrap_or(SourceVideo { kbps: 0.0, size: None });
+    let mut video = found.unwrap_or_default();
+    video.start = start;
     if video.kbps <= 0.0 {
-        video.kbps = total.filter(|t| *t > 0.0)?;
+        video.kbps = total.filter(|t| *t > 0.0).unwrap_or(0.0);
     }
-    Some(video)
+    (video.kbps > 0.0 || video.size.is_some()).then_some(video)
 }
 
 #[cfg(test)]
@@ -199,24 +217,34 @@ mod tests {
         let mkv = probe_source(MKV, None).unwrap();
         assert!((mkv.kbps - 1228.228).abs() < 1e-6, "the video's BPS tag, not the audio's");
         assert_eq!(mkv.size, Some((1920.0, 1080.0)));
+        assert_eq!((mkv.codec, mkv.fps), (Some(VideoCodec::H265), Some(23.98)));
         assert_eq!(probe_source(MKV, Some(0)), Some(mkv));
         let mp4 = probe_source(MP4, Some(0)).unwrap();
-        assert_eq!(mp4, SourceVideo { kbps: 37626.0, size: Some((3840.0, 2160.0)) });
+        let expected =
+            SourceVideo { kbps: 37626.0, size: Some((3840.0, 2160.0)), codec: Some(VideoCodec::H264), fps: Some(25.0), start: 0.0 };
+        assert_eq!(mp4, expected);
+        let ts = "  Duration: 00:00:10.00, start: 1.400000, bitrate: 2000 kb/s\n  Stream #0:0[0x100]: Video: av1 (Main), yuv420p, 1280x720, 24 fps\n";
+        let ts = probe_source(ts, None).unwrap();
+        assert_eq!((ts.codec, ts.start), (Some(VideoCodec::Av1), 1.4));
         // No figure for the stream: the whole file's.
         let bare = "  Duration: 00:01:00.00, start: 0.0, bitrate: 2500 kb/s\n  Stream #0:0: Video: vp9, yuv420p, 1280x720\n";
         assert_eq!(probe_source(bare, None).unwrap().kbps, 2500.0);
+        assert_eq!(probe_source(bare, None).unwrap().codec, None, "not one a stream carries as is");
         assert_eq!(probe_source("nothing useful", None), None);
     }
 
     #[test]
     fn source_bitrates_follow_the_sent_size() {
         let mkv = probe_source(MKV, None);
-        assert_eq!(Bitrate::SOURCE.kbps(mkv), 1228);
-        assert_eq!(Bitrate::Times(1.5).kbps(mkv), 1842);
+        let hd = Some((1920.0, 1080.0));
+        assert_eq!(Bitrate::SOURCE.kbps(mkv.as_ref(), hd), 1228);
+        assert_eq!(Bitrate::Times(1.5).kbps(mkv.as_ref(), hd), 1842);
         // 4K is sent at 1080p: a quarter of the pixels.
-        assert_eq!(Bitrate::SOURCE.kbps(probe_source(MP4, None)), 9407);
-        assert_eq!(Bitrate::Times(0.1).kbps(mkv), 500, "kept to a sensible minimum");
-        assert_eq!(Bitrate::SOURCE.kbps(None), DEFAULT_KBPS, "unknown source");
-        assert_eq!(Bitrate::Kbps(3000).kbps(None), 3000);
+        let uhd = probe_source(MP4, None);
+        assert_eq!(Bitrate::SOURCE.kbps(uhd.as_ref(), hd), 9407);
+        assert_eq!(Bitrate::SOURCE.kbps(uhd.as_ref(), None), 37626, "sent at its own size");
+        assert_eq!(Bitrate::Times(0.1).kbps(mkv.as_ref(), hd), 500, "kept to a sensible minimum");
+        assert_eq!(Bitrate::SOURCE.kbps(None, hd), DEFAULT_KBPS, "unknown source");
+        assert_eq!(Bitrate::Kbps(3000).kbps(None, hd), 3000);
     }
 }

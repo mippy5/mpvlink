@@ -1,5 +1,6 @@
 //! The "Advanced settings" page (opened from Settings): the bitrate of your
-//! stream, smoothing of streams you watch, and the STUN server. Like the Settings page, it covers what
+//! stream, smoothing of streams you watch, and the STUN server; its
+//! Encoding button opens the page about how your stream's video is made. Like the Settings page, it covers what
 //! --script-opts can set.
 
 use super::{
@@ -406,12 +407,13 @@ impl AdvancedMenu {
                 }
             }
             Hit::Field(i) => AdvancedField::ALL.get(i).map_or(Action::None, |f| self.focus(*f)),
-            Hit::Header | Hit::None => Action::None,
+            Hit::Header => Action::OpenEncoding,
+            Hit::None => Action::None,
         }
     }
 
     pub fn hover(&mut self, hit: Hit) -> Action {
-        let hit = if matches!(hit, Hit::Primary | Hit::Cancel | Hit::Left) { hit } else { Hit::None };
+        let hit = if matches!(hit, Hit::Primary | Hit::Cancel | Hit::Left | Hit::Header) { hit } else { Hit::None };
         if hit == self.hover {
             return Action::None;
         }
@@ -426,6 +428,7 @@ impl AdvancedMenu {
     pub fn render(&self, l: &Layout) -> String {
         let mut ass = Ass::new();
         draw_panel(&mut ass, l, "Advanced settings", "These apply right away, except STUN: when you next join.");
+        draw_button(&mut ass, l.header, "Encoding", ButtonKind::Outline, self.hover == Hit::Header);
         let mono = || TextStyle { align: 4, size: 20.0, color: TEXT, font: Some(MONO_FONT), ..Default::default() };
         let faint = |s: &str| (s.to_string(), TEXT_FAINT);
         let overridden = |v: &str| (format!("Overridden by --script-opts: {v}"), WARNING);
@@ -449,7 +452,7 @@ impl AdvancedMenu {
                 "BITRATE",
                 "",
                 "The source video's bitrate",
-                "Scaled down for videos larger than 1080p (they're sent at 1080p).",
+                "Scaled down with videos bigger than the largest size sent (Encoding).",
             ),
             BitrateMode::Times => (
                 "MULTIPLIER",
@@ -566,7 +569,7 @@ impl AdvancedMenu {
 }
 
 /// `n` side-by-side segments inside a choice's box.
-fn segments(r: Rect, n: usize) -> Vec<Rect> {
+pub(super) fn segments(r: Rect, n: usize) -> Vec<Rect> {
     const INSET: f64 = 5.0;
     const GAP: f64 = 4.0;
     let w = (r.w - 2.0 * INSET - (n - 1) as f64 * GAP) / n as f64;

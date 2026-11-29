@@ -11,7 +11,7 @@
 //!   script-binding mpvlink/toggle-stats show or hide the statistics panel (until restart)
 //!
 //! Options (`--script-opts=key=value,...`); these override saved settings
-//! (Settings, and its Advanced page):
+//! (Settings, its Advanced page, and that page's Encoding page):
 //!   mpvlink-server=wss://host       signaling server (default: ws://127.0.0.1:8787)
 //!   mpvlink-ffmpeg=/path/to/ffmpeg  ffmpeg for streaming your own videos (default: found on PATH)
 //!   mpvlink-kbps=6000               bitrate of your stream in kb/s, or "source", or e.g. "1.5x"
@@ -21,6 +21,13 @@
 //!   mpvlink-stats=yes               show the statistics panel (default no)
 //!   mpvlink-subtitles=tracks        send viewers the subtitle tracks to choose from, rather
 //!                                   than drawing yours into the picture (default burn)
+//!   mpvlink-format=h265             video for viewers: h264 (default), h265, av1, or copy
+//!                                   (the file's own video, unencoded)
+//!   mpvlink-encoder=libx265         encoder to try first (default: the best one found)
+//!   mpvlink-speed=fast              encoder speed: fast, balanced (default), quality
+//!   mpvlink-keyframes=1             seconds between keyframes (default 1)
+//!   mpvlink-resolution=1080         largest height sent, or "source" (default 1080)
+//!   mpvlink-fps=30                  highest frame rate sent (default: the source's)
 //!   mpvlink-stun=stun:host:port     STUN server, or "no" for none (default: Google's public one)
 //!
 //! In a room, the member list (top left) shows an arrow at whose stream you're
@@ -29,6 +36,7 @@
 
 mod ass;
 mod bitrate;
+mod encoding;
 mod ffi;
 mod ffmpeg;
 mod jitter;
@@ -49,7 +57,11 @@ mod webm;
 
 use bitrate::Bitrate;
 use jitter::Smoothing;
-use menu::{Action, AdvancedContext, AdvancedValues, Layout, Menu, SettingsContext, SettingsField, SettingsValues};
+use encoding::{Encoding, EncodingValues, Format};
+use menu::{
+    Action, AdvancedContext, AdvancedValues, EncodingContext, Layout, Menu, Placement, SettingsContext, SettingsField,
+    SettingsValues,
+};
 use mpv::{Event, Mpv};
 use mpvlink_rtc::proto::{AnimeEpisode, PeerId};
 use profile::Profile;
@@ -59,6 +71,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use mpvlink_rtc::codec::VideoCodec;
 use tracking::Tracker;
 
 /// osd-overlay ids. The menu draws over the member list.
@@ -67,6 +80,13 @@ const ROSTER_OVERLAY: &str = "2";
 const SUBTITLE_OVERLAY: &str = "3";
 const IDLE_OVERLAY: &str = "4";
 const STATS_OVERLAY: &str = "5";
+/// osd-overlay z order (higher draws on top; mpv sorts every client's
+/// overlays together, and other scripts mostly use 0). The menu takes input
+/// exclusively while open, so it has to be seen above anything another
+/// script draws. The panels and drawn-in subtitles stay at the usual level,
+/// so they don't cover another script's menus.
+const MENU_Z: &str = "10000";
+const PANEL_Z: &str = "0";
 /// Ctrl+Z, while an AniList update can be undone.
 const UNDO_SECTION: &str = "mpvlink-undo";
 /// mpvlink's client id on AniList (https://anilist.co/settings/developer,
@@ -116,10 +136,10 @@ const SESSION_MESSAGE: &str = "mpvlink-session";
 /// Signaling server when none is configured: one running on this computer.
 pub(crate) const DEFAULT_SERVER: &str = "ws://127.0.0.1:8787";
 
-/// Per-file options for playing a room's stream as raw H.264 (the usual
+/// Per-file options for playing a room's stream as raw video (the usual
 /// way; see `stream::VideoFormat`): no probing or buffering.
+/// (After `demuxer-lavf-format=` the codec's raw format: h264, hevc, obu.)
 const RAW_VIDEO_OPTIONS: &[&str] = &[
-    "demuxer-lavf-format=h264",
     "demuxer-lavf-probesize=32",
     "demuxer-lavf-analyzeduration=0",
     "demuxer-lavf-probe-info=nostreams",
@@ -194,6 +214,9 @@ struct Plugin {
     profile_path: Option<PathBuf>,
     /// Last drawn caret state, so blinking only redraws when it changes.
     caret_drawn: bool,
+    /// The menu being dragged by its heading: where in the panel it was
+    /// grabbed (overlay pixels), and where it is now.
+    menu_drag: Option<((f64, f64), Placement)>,
     /// The room we're in, if any.
     session: Option<Session>,
     /// The member list as last drawn (for clicks), and the row under the mouse.
@@ -260,6 +283,7 @@ impl Plugin {
             profile,
             profile_path,
             caret_drawn: false,
+            menu_drag: None,
             session: None,
             roster: None,
             hover: None,
@@ -354,7 +378,7 @@ impl Plugin {
             res_x / 2.0
         );
         let (rx, ry) = ((res_x.round() as i64).to_string(), (res_y as i64).to_string());
-        let r = self.mpv.command(&["osd-overlay", IDLE_OVERLAY, "ass-events", &text, &rx, &ry, "0"]);
+        let r = self.mpv.command(&["osd-overlay", IDLE_OVERLAY, "ass-events", &text, &rx, &ry, PANEL_Z]);
         self.log_err("osd-overlay", r);
     }
 
@@ -406,6 +430,7 @@ impl Plugin {
     }
 
     fn close_menu(&mut self) {
+        self.end_menu_drag();
         let Some(menu) = self.menu.take() else { return };
         // Remember the name even on cancel, so reopening doesn't lose it.
         self.remember_name(menu.name().trim());
@@ -435,11 +460,29 @@ impl Plugin {
 
     fn layout(&self) -> Layout {
         let fields = self.menu.as_ref().map_or(0, Menu::field_count);
-        Layout::new(
-            self.mpv.get_f64("osd-dimensions/w").unwrap_or(0.0),
-            self.mpv.get_f64("osd-dimensions/h").unwrap_or(0.0),
-            fields,
-        )
+        let place = self.menu_drag.map_or_else(|| Placement::parse(&self.profile.menu_position), |(_, place)| place);
+        let (w, h) = self.osd_size();
+        Layout::placed(w, h, fields, place)
+    }
+
+    /// The mouse moved while dragging the menu: move it along.
+    fn drag_menu(&mut self) {
+        let Some((grab, _)) = self.menu_drag else { return };
+        let layout = self.layout();
+        let Some((x, y)) = self.mouse(&layout) else { return };
+        let place = layout.placement_at((x - grab.0, y - grab.1));
+        self.menu_drag = Some((grab, place));
+        self.redraw();
+    }
+
+    /// The mouse button let go of the menu: it stays there, also next time.
+    fn end_menu_drag(&mut self) {
+        let Some((_, place)) = self.menu_drag.take() else { return };
+        let saved = place.to_saved();
+        if saved != self.profile.menu_position {
+            self.profile.menu_position = saved;
+            self.save_profile();
+        }
     }
 
     /// Mouse position in overlay coordinates, or None if it's outside the window.
@@ -472,7 +515,7 @@ impl Plugin {
         self.caret_drawn = menu.caret_visible();
         let (rx, ry) = (layout.res_x.to_string(), layout.res_y.to_string());
         // osd-overlay <id> <format> <data> <res_x> <res_y> <z>
-        let r = self.mpv.command(&["osd-overlay", MENU_OVERLAY, "ass-events", &data, &rx, &ry, "1"]);
+        let r = self.mpv.command(&["osd-overlay", MENU_OVERLAY, "ass-events", &data, &rx, &ry, MENU_Z]);
         self.log_err("osd-overlay", r);
     }
 
@@ -494,7 +537,7 @@ impl Plugin {
         let out = roster::render(session.room(), &state, self.hover, w, h);
         let r = if self.roster_visible {
             let (rx, ry) = (out.res_x.to_string(), out.res_y.to_string());
-            self.mpv.command(&["osd-overlay", ROSTER_OVERLAY, "ass-events", &out.data, &rx, &ry, "0"])
+            self.mpv.command(&["osd-overlay", ROSTER_OVERLAY, "ass-events", &out.data, &rx, &ry, PANEL_Z])
         } else {
             // Still laid out, so moving the mouse onto it is noticed.
             self.mpv.command(&["osd-overlay", ROSTER_OVERLAY, "none", ""])
@@ -599,7 +642,7 @@ impl Plugin {
             ass::escape(text)
         );
         let (rx, ry) = (res_x.to_string(), res_y.to_string());
-        let r = self.mpv.command(&["osd-overlay", SUBTITLE_OVERLAY, "ass-events", &data, &rx, &ry, "0"]);
+        let r = self.mpv.command(&["osd-overlay", SUBTITLE_OVERLAY, "ass-events", &data, &rx, &ry, PANEL_Z]);
         self.log_err("osd-overlay", r);
     }
 
@@ -713,7 +756,109 @@ impl Plugin {
                 self.redraw();
                 self.save_advanced(values);
             }
+            Action::OpenEncoding => {
+                let values = self.saved_encoding_values();
+                // Which encoders this ffmpeg has (it runs ffmpeg once).
+                let context = EncodingContext {
+                    encoders: ffmpeg::video_encoders(&self.ffmpeg_setting()),
+                    overrides: self.encoding_overrides(),
+                };
+                if let Some(menu) = self.menu.as_mut() {
+                    menu.open_encoding(&values, context);
+                }
+                self.redraw();
+            }
+            Action::CloseEncoding => {
+                if let Some(menu) = self.menu.as_mut() {
+                    menu.close_encoding();
+                }
+                self.redraw();
+            }
+            Action::SaveEncoding { values } => {
+                if let Some(menu) = self.menu.as_mut() {
+                    menu.close_encoding();
+                }
+                self.redraw();
+                self.save_encoding(values);
+            }
         }
+    }
+
+    /// The encoding settings as saved ("" = default).
+    fn saved_encoding_values(&self) -> EncodingValues {
+        let p = &self.profile;
+        EncodingValues {
+            format: p.video_format.clone(),
+            encoder: p.encoder.clone(),
+            speed: p.encoder_speed.clone(),
+            keyframes: p.keyframes.clone(),
+            resolution: p.max_resolution.clone(),
+            fps: p.max_fps.clone(),
+        }
+    }
+
+    /// Encoding settings from --script-opts ("" = not set there).
+    fn encoding_overrides(&self) -> EncodingValues {
+        let opt = |key: &str| self.script_opt(key).unwrap_or_default();
+        EncodingValues {
+            format: opt("mpvlink-format"),
+            encoder: opt("mpvlink-encoder"),
+            speed: opt("mpvlink-speed"),
+            keyframes: opt("mpvlink-keyframes"),
+            resolution: opt("mpvlink-resolution"),
+            fps: opt("mpvlink-fps"),
+        }
+    }
+
+    /// How our stream's video is made: --script-opts, else the saved
+    /// settings, else the defaults (each setting on its own).
+    fn encoding_setting(&self) -> Encoding {
+        let (saved, overrides) = (self.saved_encoding_values(), self.encoding_overrides());
+        let pick = |o: &String, s: &String| if o.is_empty() { s.clone() } else { o.clone() };
+        let values = EncodingValues {
+            format: pick(&overrides.format, &saved.format),
+            encoder: pick(&overrides.encoder, &saved.encoder),
+            speed: pick(&overrides.speed, &saved.speed),
+            keyframes: pick(&overrides.keyframes, &saved.keyframes),
+            resolution: pick(&overrides.resolution, &saved.resolution),
+            fps: pick(&overrides.fps, &saved.fps),
+        };
+        let (encoding, problems) = Encoding::from_values(&values);
+        for problem in problems {
+            eprintln!("[mpvlink] ignoring an encoding setting: {problem}");
+        }
+        encoding
+    }
+
+    /// Persist the encoding settings ("" = default); our stream restarts with them.
+    fn save_encoding(&mut self, values: EncodingValues) {
+        if values == self.saved_encoding_values() {
+            return;
+        }
+        let p = &mut self.profile;
+        p.video_format = values.format;
+        p.encoder = values.encoder;
+        p.encoder_speed = values.speed;
+        p.keyframes = values.keyframes;
+        p.max_resolution = values.resolution;
+        p.max_fps = values.fps;
+        self.save_profile();
+        let e = self.encoding_setting();
+        let mut note = match e.format {
+            Format::Copy => "Video for viewers: as the file has it".to_string(),
+            Format::Encode(codec) => format!(
+                "Video for viewers: {}, {}{}",
+                codec.name(),
+                e.max_height.map_or("source size".to_string(), |h| format!("up to {h}p")),
+                e.max_fps.map_or(String::new(), |f| format!(" at up to {f} fps")),
+            ),
+        };
+        if self.encoding_overrides() != EncodingValues::default() {
+            note += "\n(--script-opts overrides some of these)";
+        }
+        self.osd(&note, 5000);
+        // Restarts our stream, if we're streaming.
+        self.on_file_loaded();
     }
 
     /// Persist the advanced settings ("" = default) and say what changed.
@@ -823,7 +968,7 @@ impl Plugin {
         let tracking = self.tracker.status();
         let out = statspanel::render(&telemetry::snapshot(), tracking.as_ref(), w, h);
         let (rx, ry) = (out.res_x.to_string(), out.res_y.to_string());
-        let r = self.mpv.command(&["osd-overlay", STATS_OVERLAY, "ass-events", &out.data, &rx, &ry, "0"]);
+        let r = self.mpv.command(&["osd-overlay", STATS_OVERLAY, "ass-events", &out.data, &rx, &ry, PANEL_Z]);
         self.log_err("osd-overlay", r);
         self.stats_next_draw = Some(Instant::now() + STATS_REDRAW);
     }
@@ -953,8 +1098,8 @@ impl Plugin {
         let notify = Arc::new(move |event: SessionEvent| {
             let (kind, text, extra) = match event {
                 SessionEvent::Status(t) => ("status", t, String::new()),
-                SessionEvent::WatchStarted { peer, name, audio } => {
-                    ("watch", name, format!("{peer}:{}", if audio { "audio" } else { "" }))
+                SessionEvent::WatchStarted { peer, name, audio, codec } => {
+                    ("watch", name, format!("{peer}:{}:{}", if audio { "audio" } else { "" }, codec.id()))
                 }
                 SessionEvent::AudioStarted { peer } => ("audio", String::new(), peer.to_string()),
                 SessionEvent::StreamEnded(t) => ("ended", t, String::new()),
@@ -999,7 +1144,9 @@ impl Plugin {
         match kind {
             "status" => self.osd(text, 4000),
             "watch" => {
-                let (peer, audio) = extra.split_once(':').unwrap_or((extra, ""));
+                let mut parts = extra.split(':');
+                let (peer, audio) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+                let codec = parts.next().and_then(VideoCodec::from_id).unwrap_or_default();
                 let Ok(peer) = peer.parse::<PeerId>() else { return };
                 // Stale if the user has switched to someone else since.
                 if session.room_state().target != Some(peer) {
@@ -1008,10 +1155,10 @@ impl Plugin {
                 // A reconnect can bring a fresh offer for a stream we're already
                 // playing; its frames go into the same queue, so keep playing.
                 let path = self.mpv.get_string("path").unwrap_or_default();
-                if [stream::url(&room, peer), stream::matroska_url(&room, peer)].contains(&path) {
+                if stream::plays(&path, &room, peer).is_some_and(|k| k.codec == codec) {
                     return;
                 }
-                self.watching = Some(Watching { peer, title: text.replace(',', " "), audio: audio == "audio" });
+                self.watching = Some(Watching { peer, title: text.replace(',', " "), audio: audio == "audio", codec });
                 // Files from someone else (we switched) don't apply.
                 if self.stream_files.as_ref().is_some_and(|f| f.peer != peer) {
                     self.drop_stream_files();
@@ -1032,7 +1179,8 @@ impl Plugin {
                 self.drop_stream_files();
                 self.stream_files = Some(StreamFiles { peer, dir, files });
                 if self.watching.as_ref().is_some_and(|w| w.peer == peer) {
-                    let playing_matroska = self.mpv.get_string("path").as_deref() == Some(stream::matroska_url(&room, peer).as_str());
+                    let path = self.mpv.get_string("path").unwrap_or_default();
+                    let playing_matroska = stream::plays(&path, &room, peer).is_some_and(|k| k.matroska);
                     if playing_matroska {
                         self.add_stream_tracks();
                     } else {
@@ -1078,10 +1226,9 @@ impl Plugin {
                 let Ok(peer) = extra.parse::<PeerId>() else { return };
                 // Only for the stream that's playing, and only once (a
                 // reconnect brings this again for a track that's there).
-                let path = self.mpv.get_string("path");
-                let matroska = path.as_deref() == Some(stream::matroska_url(&room, peer).as_str());
+                let path = self.mpv.get_string("path").unwrap_or_default();
                 let url = stream::audio_url(&room, peer);
-                let playing = matroska || path.as_deref() == Some(stream::url(&room, peer).as_str());
+                let playing = stream::plays(&path, &room, peer).is_some();
                 if playing && !self.has_external_track(&url) {
                     self.log_err("audio-add", self.mpv.command(&["audio-add", &url, "select"]));
                 }
@@ -1174,18 +1321,20 @@ impl Plugin {
     }
 
     /// Play the stream we're watching: as Matroska when its streamer sent
-    /// subtitle tracks (they need its timestamps), else as raw H.264.
+    /// subtitle tracks (they need its timestamps), else as raw video.
     fn load_stream(&mut self) {
         let (Some(w), Some(session)) = (&self.watching, &self.session) else { return };
         let room = session.room().to_string();
         let matroska = self.stream_files.as_ref().is_some_and(|f| f.peer == w.peer);
-        let (url, format_options) = if matroska {
-            (stream::matroska_url(&room, w.peer), MATROSKA_VIDEO_OPTIONS)
+        let kind = stream::Kind { matroska, codec: w.codec };
+        let format_options = if matroska {
+            MATROSKA_VIDEO_OPTIONS.join(",")
         } else {
-            (stream::url(&room, w.peer), RAW_VIDEO_OPTIONS)
+            format!("demuxer-lavf-format={},{}", w.codec.raw_format(), RAW_VIDEO_OPTIONS.join(","))
         };
+        let url = stream::video_url(&room, w.peer, kind);
         // The format's options last: they override the shared ones.
-        let mut options = [LOW_LATENCY_OPTIONS, format_options].concat().join(",")
+        let mut options = format!("{},{format_options}", LOW_LATENCY_OPTIONS.join(","))
             + &format!(",force-media-title={} — room {room}", w.title);
         if w.audio {
             // -append adds one entry; plain audio-files is a path list
@@ -1255,7 +1404,7 @@ impl Plugin {
     fn sync_subtitles(&mut self) {
         let path = self.mpv.get_string("path").unwrap_or_default();
         let room = self.session.as_ref().map(|s| s.room().to_string());
-        let watching = path.starts_with(&format!("{}://", stream::PROTOCOL)) && path.ends_with("/mkv");
+        let watching = stream::is_matroska_url(&path);
         let offset = room.filter(|_| watching).and_then(|r| stream::subtitle_offset(&r));
         let applied = self.sub_offset.unwrap_or(0.0);
         let target = offset.unwrap_or(0.0);
@@ -1341,6 +1490,7 @@ impl Plugin {
             tracks_for_viewers,
             ffmpeg: self.ffmpeg_setting(),
             bitrate: self.bitrate_setting(),
+            encoding: self.encoding_setting(),
             clock: Arc::new(move || remote.get_f64("time-pos")),
             speed: Arc::new(move || speed_remote.get_f64("speed")),
             seeks: self.seeks.clone(),
@@ -1353,6 +1503,11 @@ impl Plugin {
     /// in: --script-opts (mpvlink-subtitles=tracks|burn), else the saved
     /// setting; drawn in by default.
     fn subtitles_as_tracks(&self) -> bool {
+        // Video sent as the file has it can't have anything drawn in.
+        let format = self.script_opt("mpvlink-format").unwrap_or_else(|| self.profile.video_format.clone());
+        if Format::parse(&format) == Ok(Format::Copy) {
+            return true;
+        }
         match self.script_opt("mpvlink-subtitles").as_deref() {
             Some(v) => v == "tracks",
             None => self.profile.viewer_subtitles == "tracks",
@@ -1405,6 +1560,12 @@ impl Plugin {
             let pack = subexport::export(&ffmpeg, &source, &tracks);
             // Only if no newer file (or set of tracks) came along meanwhile.
             if latest.load(Ordering::SeqCst) == generation {
+                // No subtitles: nothing to send (viewers then needn't switch
+                // to playing the stream as Matroska).
+                if !pack.files.iter().any(|f| f.meta["kind"] == "subtitle") {
+                    setter.set(None);
+                    return;
+                }
                 eprintln!("[mpvlink] sending viewers {} subtitle file(s)", pack.files.len());
                 setter.set(Some(pack));
             }
@@ -1571,6 +1732,11 @@ impl Plugin {
         // held Ctrl+j toggles the menu over and over and Ctrl+v pastes many times.
         let repeatable = matches!(name, "text" | "backspace");
         match state.chars().next() {
+            // Letting go of the mouse button ends a drag of the menu.
+            Some('u') if name == "click" => {
+                self.end_menu_drag();
+                return;
+            }
             Some('d' | 'p') => {}
             Some('r') if repeatable => {}
             _ => return,
@@ -1636,6 +1802,13 @@ impl Plugin {
                 "right" => menu.arrow(1),
                 "close" => menu.escape(),
                 "paste" => menu.insert(clipboard.as_deref().unwrap_or("")),
+                // Pressing on the heading picks the menu up ("p": a click
+                // whose release can't be tracked, so it can't drag).
+                "click" if state.starts_with('d') && mouse.is_some_and(|pos| layout.drag_handle(pos)) => {
+                    let (pos, origin) = (mouse.unwrap_or_default(), layout.panel_origin());
+                    self.menu_drag = Some(((pos.0 - origin.0, pos.1 - origin.1), layout.placement_at(origin)));
+                    Action::None
+                }
                 "click" => mouse.map_or(Action::None, |pos| menu.click(pos, &layout)),
                 _ => Action::None,
             }
@@ -1652,7 +1825,9 @@ impl Plugin {
                 self.draw_subtitle(&subtitle);
             }
             OBSERVE_MOUSE => {
-                if self.menu.is_some() {
+                if self.menu_drag.is_some() {
+                    self.drag_menu();
+                } else if self.menu.is_some() {
                     let layout = self.layout();
                     let mouse = self.mouse(&layout);
                     if let Some(menu) = self.menu.as_mut() {
@@ -1755,7 +1930,7 @@ impl Plugin {
                 },
                 Event::PropertyChange { id } => self.on_property_change(id),
                 Event::FileLoaded => {
-                    if self.mpv.get_string("path").is_some_and(|p| p.ends_with("/mkv")) {
+                    if self.mpv.get_string("path").is_some_and(|p| stream::is_matroska_url(&p)) {
                         self.add_stream_tracks();
                     }
                     self.sync_subtitles();
@@ -1797,6 +1972,7 @@ struct Watching {
     peer: PeerId,
     title: String,
     audio: bool,
+    codec: VideoCodec,
 }
 
 /// Files a streamer sent (subtitle tracks and fonts), saved in `dir`.

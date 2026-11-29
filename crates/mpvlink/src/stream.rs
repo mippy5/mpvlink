@@ -4,9 +4,10 @@
 //! carrying whichever stream is being watched; the peer part of the URL just
 //! makes switching streams a new file for mpv.
 //!
-//! The WebRTC session pushes whole H.264 frames into a [`FrameQueue`]; mpv's
-//! demuxer pulls bytes out through the stream callbacks below, as if reading
-//! a raw .h264 file that never ends.
+//! The WebRTC session pushes whole frames (H.264, H.265 or AV1) into a
+//! [`FrameQueue`]; mpv's demuxer pulls bytes out through the stream
+//! callbacks below, as if reading a raw video file that never ends. The
+//! URL says the codec, which also picks the demuxer.
 //!
 //! Each frame has a time to be shown (see [`crate::jitter`]): mpv can't read
 //! a frame before then, which evens out uneven arrival. With smoothing off,
@@ -20,6 +21,7 @@
 use crate::ffi::{MPV_ERROR_LOADING_FAILED, mpv_stream_cb_info};
 use crate::{mpegts, webm};
 use bytes::Bytes;
+use mpvlink_rtc::codec::{Position, VideoCodec};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,25 +39,29 @@ const MAX_HELD_FRAMES: usize = 80;
 /// How the video reaches mpv.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VideoFormat {
-    /// Raw H.264 (Annex B): no timestamps; frames show as they arrive.
+    /// The codec's raw byte stream: no timestamps; frames show as they arrive.
     #[default]
     Raw,
     /// Matroska with timestamps, so subtitle tracks can be timed to the
     /// stream (see [`FrameQueue::subtitle_offset`]).
     ///
-    /// The timestamps follow real time (when each frame is due), not the
-    /// file: they never jump (a seek, pause or speed change on the streamer's
-    /// side would make mpv wait or rush), and since the first frames are
-    /// stamped close together, every later frame is "late" to mpv and shows
-    /// at once, as raw H.264 does. How far that timeline is from the file's
-    /// is the subtitle offset.
+    /// The timestamps follow real time (when each frame is due to be
+    /// shown), not the file: they never jump (a seek, pause or speed change
+    /// on the streamer's side would make mpv wait or rush), and since the
+    /// first second is squeezed into a moment, every later frame is "late"
+    /// to mpv and shows at once, as raw video does. How far that timeline is
+    /// from the file's is the subtitle offset.
+    ///
+    /// Squeezing is a fixed, increasing function of the time a frame is
+    /// shown, so frames decoded out of the order they're shown in (B-frames)
+    /// keep their order.
     Matroska,
 }
 
-/// Matroska: how many frames start the stream stamped 1 ms apart, putting
-/// mpv's clock that far behind (about a second) so later frames show the
-/// moment they arrive.
-const HEAD_START_FRAMES: u32 = 25;
+/// Matroska: the start of the stream that's squeezed, and how much (to a
+/// twentieth: mpv's clock ends up that far, 0.95 s, behind).
+const HEAD_START: f64 = 1.0;
+const HEAD_START_PACE: f64 = 0.05;
 
 /// A frame waiting to be read.
 struct Queued {
@@ -63,8 +69,8 @@ struct Queued {
     keyframe: bool,
     /// When it may be read.
     show: Instant,
-    /// Its position in the streamed file, seconds (if the sender says).
-    position: Option<f64>,
+    /// Its position in the streamed file (if the sender says).
+    position: Option<Position>,
 }
 
 #[derive(Default)]
@@ -74,16 +80,21 @@ struct Inner {
     out: Vec<u8>,
     offset: usize,
     format: VideoFormat,
-    /// Matroska: the header went out (it needs the first keyframe's
-    /// parameter sets); the timeline so far (ms) and when the last frame
-    /// was due; frames stamped so far.
+    /// What the reader expects (frames in another codec are dropped: they
+    /// come from before a switch, until mpv opens the stream again).
+    codec: VideoCodec,
+    /// The stream's start went out (Matroska: the header, which needs the
+    /// first keyframe's headers).
     header_sent: bool,
+    /// Matroska: when the first frame was shown (the timeline's start), and
+    /// the last timestamp given.
+    started: Option<Instant>,
+    last_ticks: Option<u64>,
+    /// Some frame was shown later than it was decoded (B-frames).
+    reordered: bool,
     /// How far the timeline is from the file (stream - file, ms), as of the
     /// latest frame handed to mpv.
     offset_ms: Option<f64>,
-    stream_ms: f64,
-    last_show: Option<Instant>,
-    stamped: u32,
     /// No more data until `reset`; readers get EOF once drained.
     ended: bool,
     /// Discard frames until a keyframe (after dropping backlog).
@@ -93,26 +104,40 @@ struct Inner {
 impl Inner {
     /// The bytes mpv gets for `frame`.
     fn format(&mut self, frame: Queued) -> Vec<u8> {
-        if self.format == VideoFormat::Raw {
-            return frame.data.to_vec();
-        }
+        let codec = self.codec;
         let mut out = Vec::new();
+        if self.format == VideoFormat::Raw {
+            if !std::mem::replace(&mut self.header_sent, true) {
+                out.extend_from_slice(codec.stream_start());
+            }
+            out.extend_from_slice(&frame.data);
+            out.extend_from_slice(codec.frame_end());
+            return out;
+        }
         if !self.header_sent {
-            let find = |t: u8| mpvlink_rtc::h264::nal_units(&frame.data).find(|n| n[0] & 0x1F == t).map(<[u8]>::to_vec);
-            let (Some(sps), Some(pps)) = (find(7), find(8)) else { return out }; // can't start here
-            out.extend(webm::video_header(&sps, &pps));
+            let Some(header) = webm::video_header(codec, &frame.data) else { return out }; // can't start here
+            out.extend(header);
             self.header_sent = true;
         }
-        // Real time since the last frame was due (1 ms during the head start).
-        if let Some(last) = self.last_show {
-            let gap = frame.show.saturating_duration_since(last).as_secs_f64() * 1000.0;
-            self.stream_ms += if self.stamped < HEAD_START_FRAMES { 1.0 } else { gap.max(1.0) };
+        // Frames are due as they're decoded; one shown later than that
+        // (B-frames) is shown that much later.
+        let lead = frame.position.map_or(0.0, |p| (p.shown - p.decoded).max(0.0));
+        let shown = frame.show + Duration::from_secs_f64(lead);
+        let started = *self.started.get_or_insert(frame.show);
+        let t = shown.saturating_duration_since(started).as_secs_f64();
+        let stamp = if t < HEAD_START { t * HEAD_START_PACE } else { HEAD_START * HEAD_START_PACE + t - HEAD_START };
+        let mut ticks = (stamp * webm::VIDEO_TICKS_PER_SECOND).round() as u64;
+        // Frames all in display order (no B-frames): never two at once.
+        self.reordered |= lead > 0.0;
+        if !self.reordered
+            && let Some(last) = self.last_ticks
+        {
+            ticks = ticks.max(last + 1);
         }
-        self.last_show = Some(frame.show);
-        self.stamped += 1;
-        out.extend(webm::video_cluster(self.stream_ms.round() as u64, frame.keyframe, &frame.data));
+        self.last_ticks = Some(ticks);
+        out.extend(webm::video_cluster(codec, ticks, frame.keyframe, &frame.data));
         if let Some(position) = frame.position {
-            self.offset_ms = Some(self.stream_ms - position * 1000.0);
+            self.offset_ms = Some((ticks as f64 / webm::VIDEO_TICKS_PER_SECOND - position.shown) * 1000.0);
         }
         out
     }
@@ -129,11 +154,15 @@ impl FrameQueue {
         Arc::new(Self { inner: Mutex::new(Inner { need_keyframe: true, ..Default::default() }), ..Default::default() })
     }
 
-    /// Queue a complete frame, to be read from `show` on; `position`: where
-    /// it is in the streamed file. Returns true if the queue is waiting for a
-    /// keyframe, in which case the caller should ask the sender for one.
-    pub fn push(&self, frame: Bytes, keyframe: bool, show: Instant, position: Option<f64>) -> bool {
+    /// Queue a complete frame in `codec`, to be read from `show` on;
+    /// `position`: where it is in the streamed file. Returns true if the
+    /// queue is waiting for a keyframe, in which case the caller should ask
+    /// the sender for one.
+    pub fn push(&self, frame: Bytes, codec: VideoCodec, keyframe: bool, show: Instant, position: Option<Position>) -> bool {
         let mut q = self.inner.lock().unwrap();
+        if codec != q.codec {
+            return false;
+        }
         let now = Instant::now();
         let due = q.frames.iter().take_while(|f| f.show <= now).count();
         if due >= MAX_QUEUED_FRAMES || q.frames.len() >= MAX_HELD_FRAMES {
@@ -165,18 +194,18 @@ impl FrameQueue {
     }
 
     /// Start a fresh stream (e.g. a new publisher): clear everything (but
-    /// keep the reader's format).
+    /// keep what the reader expects).
     pub fn reset(&self) {
         let mut q = self.inner.lock().unwrap();
-        let format = q.format;
-        *q = Inner { need_keyframe: true, format, ..Default::default() };
+        let (format, codec) = (q.format, q.codec);
+        *q = Inner { need_keyframe: true, format, codec, ..Default::default() };
     }
 
-    /// A new reader starts at "now", in `format`: drop the backlog, resume
-    /// at a keyframe.
-    fn attach_reader(&self, format: VideoFormat) {
+    /// A new reader starts at "now", in `format` and `codec`: drop the
+    /// backlog, resume at a keyframe.
+    fn attach_reader(&self, format: VideoFormat, codec: VideoCodec) {
         let mut q = self.inner.lock().unwrap();
-        *q = Inner { need_keyframe: true, format, ..Default::default() };
+        *q = Inner { need_keyframe: true, format, codec, ..Default::default() };
     }
 
     /// Blocking read for mpv. Returns bytes read, 0 at EOF, -1 if cancelled.
@@ -399,17 +428,85 @@ pub fn unpublish(room: &str) {
     routes().lock().unwrap().remove(room);
 }
 
-pub fn url(room: &str, peer: u64) -> String {
+fn base_url(room: &str, peer: u64) -> String {
     format!("{PROTOCOL}://{room}/{peer}")
 }
 
-pub fn audio_url(room: &str, peer: u64) -> String {
-    format!("{}/audio", url(room, peer))
+/// How a room's video is played: as Matroska or raw, and in which codec.
+/// Each is a URL of its own, so a change makes mpv open the stream again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Kind {
+    pub matroska: bool,
+    pub codec: VideoCodec,
 }
 
-/// The video as Matroska, with timestamps (see [`VideoFormat::Matroska`]).
-pub fn matroska_url(room: &str, peer: u64) -> String {
-    format!("{}/mkv", url(room, peer))
+impl Kind {
+    /// The URL's last part (None: plain H.264, the URL from before there were others).
+    fn part(self) -> Option<String> {
+        let mut part = String::new();
+        if self.matroska {
+            part += "mkv-";
+        }
+        part += self.codec.id();
+        match part.as_str() {
+            "h264" => None,
+            "mkv-h264" => Some("mkv".into()),
+            _ => Some(part),
+        }
+    }
+
+    fn parse(part: Option<&str>) -> Option<Self> {
+        let part = match part {
+            None => "h264",
+            Some("mkv") => "mkv-h264",
+            Some(p) => p,
+        };
+        let (matroska, codec) = part.strip_prefix("mkv-").map_or((false, part), |c| (true, c));
+        Some(Self { matroska, codec: VideoCodec::from_id(codec)? })
+    }
+}
+
+/// The URL of `peer`'s video in `room`, played as `kind`.
+pub fn video_url(room: &str, peer: u64, kind: Kind) -> String {
+    match kind.part() {
+        None => base_url(room, peer),
+        Some(part) => format!("{}/{part}", base_url(room, peer)),
+    }
+}
+
+/// Plain raw video in `codec`.
+#[cfg(test)]
+pub fn url(room: &str, peer: u64, codec: VideoCodec) -> String {
+    video_url(room, peer, Kind { matroska: false, codec })
+}
+
+pub fn audio_url(room: &str, peer: u64) -> String {
+    format!("{}/audio", base_url(room, peer))
+}
+
+/// Matroska in `codec`.
+#[cfg(test)]
+pub fn matroska_url(room: &str, peer: u64, codec: VideoCodec) -> String {
+    video_url(room, peer, Kind { matroska: true, codec })
+}
+
+/// The room, peer and kind of a stream's video URL.
+fn parse_url(path: &str) -> Option<(&str, &str, Kind)> {
+    let rest = path.strip_prefix(PROTOCOL)?.strip_prefix("://")?;
+    let mut parts = rest.split('/');
+    let (room, peer, kind) = (parts.next()?, parts.next()?, parts.next());
+    Some((room, peer, Kind::parse(kind)?))
+}
+
+/// Whether `path` is a room's stream played as Matroska.
+pub fn is_matroska_url(path: &str) -> bool {
+    parse_url(path).is_some_and(|(_, _, kind)| kind.matroska)
+}
+
+/// How `path` plays `peer`'s stream in `room`, if it's that.
+pub fn plays(path: &str, room: &str, peer: u64) -> Option<Kind> {
+    let (r, p, kind) = parse_url(path)?;
+    (r == room && p == peer.to_string()).then_some(kind)
 }
 
 /// The subtitle offset of `room`'s stream (see [`FrameQueue::subtitle_offset`]).
@@ -441,7 +538,6 @@ pub unsafe extern "C" fn open(_user_data: *mut c_void, uri: *mut c_char, info: *
     let room = parts.next().unwrap_or_default();
     let kind = parts.nth(1);
     let audio = kind == Some("audio");
-    let matroska = kind == Some("mkv");
     let Some((video_queue, audio_queue)) = routes().lock().unwrap().get(room).cloned() else {
         return MPV_ERROR_LOADING_FAILED;
     };
@@ -449,8 +545,9 @@ pub unsafe extern "C" fn open(_user_data: *mut c_void, uri: *mut c_char, info: *
         audio_queue.attach_reader();
         Source::Audio(audio_queue)
     } else {
-        let format = if matroska { VideoFormat::Matroska } else { VideoFormat::Raw };
-        video_queue.attach_reader(format);
+        let Some(kind) = Kind::parse(kind) else { return MPV_ERROR_LOADING_FAILED };
+        let format = if kind.matroska { VideoFormat::Matroska } else { VideoFormat::Raw };
+        video_queue.attach_reader(format, kind.codec);
         Source::Video(video_queue)
     };
     let reader = Box::new(Reader { source, cancelled: AtomicBool::new(false) });
@@ -489,6 +586,13 @@ unsafe extern "C" fn cancel(cookie: *mut c_void) {
 mod tests {
     use super::*;
 
+    const H264: VideoCodec = VideoCodec::H264;
+
+    /// Frames as raw H.264 reads them: each followed by a delimiter.
+    fn raw(frames: &[&[u8]]) -> Vec<u8> {
+        frames.iter().flat_map(|f| [*f, H264.frame_end()].concat()).collect()
+    }
+
     fn read_all(q: &FrameQueue) -> Vec<u8> {
         let never = AtomicBool::new(false);
         let mut out = Vec::new();
@@ -505,37 +609,37 @@ mod tests {
     #[test]
     fn starts_at_a_keyframe_and_reads_in_order() {
         let q = FrameQueue::new();
-        assert!(q.push(Bytes::from_static(b"p0"), false, Instant::now(), None), "needs a keyframe first");
-        assert!(!q.push(Bytes::from_static(b"KEY1"), true, Instant::now(), None));
-        assert!(!q.push(Bytes::from_static(b"p2"), false, Instant::now(), None));
-        assert_eq!(read_all(&q), b"KEY1p2");
+        assert!(q.push(Bytes::from_static(b"p0"), H264, false, Instant::now(), None), "needs a keyframe first");
+        assert!(!q.push(Bytes::from_static(b"KEY1"), H264, true, Instant::now(), None));
+        assert!(!q.push(Bytes::from_static(b"p2"), H264, false, Instant::now(), None));
+        assert_eq!(read_all(&q), raw(&[b"KEY1", b"p2"]));
     }
 
     #[test]
     fn overflow_drops_backlog_and_waits_for_keyframe() {
         let q = FrameQueue::new();
-        q.push(Bytes::from_static(b"K"), true, Instant::now(), None);
+        q.push(Bytes::from_static(b"K"), H264, true, Instant::now(), None);
         for _ in 1..MAX_QUEUED_FRAMES {
-            q.push(Bytes::from_static(b"p"), false, Instant::now(), None);
+            q.push(Bytes::from_static(b"p"), H264, false, Instant::now(), None);
         }
-        assert!(q.push(Bytes::from_static(b"x"), false, Instant::now(), None), "overflow -> keyframe wanted");
-        assert!(q.push(Bytes::from_static(b"y"), false, Instant::now(), None));
-        assert!(!q.push(Bytes::from_static(b"K2"), true, Instant::now(), None));
-        assert_eq!(read_all(&q), b"K2");
+        assert!(q.push(Bytes::from_static(b"x"), H264, false, Instant::now(), None), "overflow -> keyframe wanted");
+        assert!(q.push(Bytes::from_static(b"y"), H264, false, Instant::now(), None));
+        assert!(!q.push(Bytes::from_static(b"K2"), H264, true, Instant::now(), None));
+        assert_eq!(read_all(&q), raw(&[b"K2"]));
     }
 
     #[test]
     fn overflow_keeps_partially_read_frame() {
         let q = FrameQueue::new();
-        q.push(Bytes::from_static(b"KEYFRAME"), true, Instant::now(), None);
+        q.push(Bytes::from_static(b"KEYFRAME"), H264, true, Instant::now(), None);
         let never = AtomicBool::new(false);
         let mut buf = [0u8; 3];
         assert_eq!(q.read(&mut buf, &never), 3);
         for _ in 0..MAX_QUEUED_FRAMES {
-            q.push(Bytes::from_static(b"p"), false, Instant::now(), None);
+            q.push(Bytes::from_static(b"p"), H264, false, Instant::now(), None);
         }
-        q.push(Bytes::from_static(b"K2"), true, Instant::now(), None);
-        assert_eq!(read_all(&q), b"FRAMEK2");
+        q.push(Bytes::from_static(b"K2"), H264, true, Instant::now(), None);
+        assert_eq!(read_all(&q), [&b"FRAME"[..], H264.frame_end(), &raw(&[b"K2"])].concat());
     }
 
     #[test]
@@ -543,14 +647,110 @@ mod tests {
         let q = FrameQueue::new();
         let start = Instant::now();
         let later = start + Duration::from_millis(60);
-        q.push(Bytes::from_static(b"K"), true, later, None);
+        q.push(Bytes::from_static(b"K"), H264, true, later, None);
         // Held frames don't count as backlog.
         for _ in 0..MAX_QUEUED_FRAMES {
-            assert!(!q.push(Bytes::from_static(b"p"), false, later, None));
+            assert!(!q.push(Bytes::from_static(b"p"), H264, false, later, None));
         }
         let never = AtomicBool::new(false);
-        assert_eq!(q.read(&mut [0u8; 4], &never), 1);
+        assert!(q.read(&mut [0u8; 4], &never) > 0);
         assert!(start.elapsed() >= Duration::from_millis(60), "read waited for the frame's time");
+    }
+
+    #[test]
+    fn other_codecs_frames_are_dropped_and_av1_starts_with_a_delimiter() {
+        let q = FrameQueue::new();
+        q.attach_reader(VideoFormat::Raw, VideoCodec::Av1);
+        assert!(!q.push(Bytes::from_static(b"h264"), H264, true, Instant::now(), None), "dropped, no keyframe request");
+        q.push(Bytes::from_static(b"KEY"), VideoCodec::Av1, true, Instant::now(), None);
+        q.push(Bytes::from_static(b"p"), VideoCodec::Av1, false, Instant::now(), None);
+        let td = VideoCodec::Av1.frame_end();
+        assert_eq!(read_all(&q), [td, b"KEY", td, b"p", td].concat());
+    }
+
+    #[test]
+    fn urls_say_the_codec() {
+        assert_eq!(url("R", 7, H264), "mpvlink://R/7", "as before other codecs");
+        assert_eq!(matroska_url("R", 7, H264), "mpvlink://R/7/mkv");
+        assert_eq!(url("R", 7, VideoCodec::H265), "mpvlink://R/7/h265");
+        assert_eq!(matroska_url("R", 7, VideoCodec::Av1), "mpvlink://R/7/mkv-av1");
+        let kind = |matroska, codec| Kind { matroska, codec };
+        for k in [kind(true, H264), kind(false, H264), kind(true, VideoCodec::Av1), kind(false, VideoCodec::H265)] {
+            assert_eq!(plays(&video_url("R", 7, k), "R", 7), Some(k), "{k:?}");
+        }
+        assert_eq!(Kind::parse(Some("vp9")), None);
+        assert!(is_matroska_url("mpvlink://R/7/mkv") && is_matroska_url("mpvlink://R/7/mkv-av1"));
+        assert!(!is_matroska_url("mpvlink://R/7/h265") && !is_matroska_url("/films/mkv"));
+        assert_eq!(plays("mpvlink://R/8/mkv", "R", 7), None);
+        assert_eq!(plays("mpvlink://R/7/audio", "R", 7), None);
+    }
+
+    /// The timestamp of each Matroska cluster in `bytes`.
+    fn cluster_ticks(bytes: &[u8]) -> Vec<u64> {
+        bytes
+            .windows(4)
+            .enumerate()
+            .filter(|(_, w)| *w == [0x1F, 0x43, 0xB6, 0x75])
+            .map(|(i, _)| {
+                let at = i + 4 + 8; // ID, 8-byte size, then the Timecode element
+                // Sizes are 0x01 then 7 bytes.
+                let len = bytes[at + 2..at + 9].iter().fold(0usize, |v, b| v << 8 | usize::from(*b));
+                bytes[at + 9..at + 9 + len].iter().fold(0, |v, b| v << 8 | u64::from(*b))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matroska_keeps_b_frames_in_display_order() {
+        // Decode order I0 P4 B2 B1 B3 P8 B6 B5 B7 (frame numbers are display
+        // order), arriving at their decode times, 40 ms apart, with a lead
+        // of 2 frames for the I-frame.
+        let order = [0u32, 4, 2, 1, 3, 8, 6, 5, 7];
+        let mut inner = Inner { format: VideoFormat::Matroska, ..Default::default() };
+        // SPS/PPS/IDR, so the header can be written.
+        let key = Bytes::from_static(&[0, 0, 0, 1, 0x67, 0x42, 0, 0x1F, 0, 0, 0, 1, 0x68, 1, 0, 0, 0, 1, 0x65, 1]);
+        let base = Instant::now();
+        let mut ticks_by_frame = Vec::new();
+        for (i, n) in order.into_iter().enumerate() {
+            let decoded = i as f64 * 0.04 - 0.08;
+            let shown = f64::from(n) * 0.04;
+            let show = base + Duration::from_millis(i as u64 * 40);
+            let frame = Queued { data: key.clone(), keyframe: i == 0, show, position: Some(Position { shown, decoded, run: 0 }) };
+            let ticks = cluster_ticks(&inner.format(frame));
+            ticks_by_frame.push((n, ticks[0]));
+        }
+        ticks_by_frame.sort();
+        let ticks: Vec<u64> = ticks_by_frame.iter().map(|(_, t)| *t).collect();
+        assert!(ticks.windows(2).all(|w| w[0] < w[1]), "increasing in display order: {ticks:?}");
+    }
+
+    /// Write what a Matroska reader gets for a stream: `MKV_FROM_TS=in.ts
+    /// MKV_CODEC=h265 MKV_OUT=out.mkv cargo test -p mpvlink matroska_from_ts -- --ignored`
+    /// (with MKV_RAW=1: the raw byte stream instead)
+    /// (the TS from ffmpeg, as the pipeline reads it; frames arrive at their
+    /// decode times).
+    #[test]
+    #[ignore]
+    fn matroska_from_ts() {
+        let data = std::fs::read(std::env::var("MKV_FROM_TS").unwrap()).unwrap();
+        let codec = VideoCodec::from_id(&std::env::var("MKV_CODEC").unwrap()).unwrap();
+        let mut demux = mpegts::TsDemuxer::new();
+        let mut frames = Vec::new();
+        demux.push(&data, &mut frames);
+        demux.finish(&mut frames);
+        let format = if std::env::var("MKV_RAW").is_ok() { VideoFormat::Raw } else { VideoFormat::Matroska };
+        let mut inner = Inner { format, codec, ..Default::default() };
+        let base = Instant::now();
+        let first = frames.iter().find(|f| f.kind == mpegts::Kind::Video).unwrap().dts;
+        let mut out = Vec::new();
+        for f in frames.into_iter().filter(|f| f.kind == mpegts::Kind::Video) {
+            let position = Position { shown: f.pts as f64 / 90_000.0, decoded: f.dts as f64 / 90_000.0, run: 0 };
+            let sent = codec.prepare(&f.data, Some(position));
+            let show = base + Duration::from_secs_f64((f.dts - first) as f64 / 90_000.0);
+            let keyframe = codec.is_keyframe(&sent);
+            out.extend(inner.format(Queued { data: sent, keyframe, show, position: Some(position) }));
+        }
+        std::fs::write(std::env::var("MKV_OUT").unwrap(), out).unwrap();
     }
 
     #[test]

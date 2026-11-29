@@ -271,6 +271,14 @@ impl Playout {
 
     /// When to show a frame that arrived at `arrival` with RTP timestamp
     /// `ts`. Never before it arrived.
+    /// The sender started over (a seek, say): time frames afresh, as after
+    /// a jump in their timing (the gap may be too small to tell).
+    pub fn restart(&mut self) {
+        self.window.samples.clear();
+        self.offset = None;
+        self.period.rebases += 1;
+    }
+
     pub fn schedule(&mut self, arrival: Instant, ts: u32, smoothing: Smoothing) -> Instant {
         let at = arrival.saturating_duration_since(self.epoch).as_secs_f64();
         let stamp = self.rtp.unwrap(ts) as f64 / VIDEO_RATE;

@@ -45,16 +45,17 @@ path under **ffmpeg**; the page shows which ffmpeg is in use. Or set it in
 script-opts-append=mpvlink-ffmpeg=/path/to/ffmpeg
 ```
 
-Hardware encoding is used when available (VideoToolbox on macOS; NVENC or
-Quick Sync on Windows/Linux), else x264. The stream is at most 1080p.
+Hardware encoding is used when available (VideoToolbox on macOS; NVENC,
+Quick Sync or AMF on Windows/Linux), else a software encoder. By default the
+stream is H.264, at most 1080p; see "Encoding" below for other choices.
 
 The video bitrate is 6000 kbit/s by default. To change it, open **Settings**,
 then **Advanced**, and pick one of these:
 
 - **Match source:** the bitrate of the video you play. A video larger than
-  1080p is sent at 1080p, so its bitrate is scaled down to match (e.g. a 4K
-  file at 40 Mbit/s streams at 10). Results are kept between 500 and 50,000
-  kbit/s.
+  the largest size sent (1080p by default) is scaled down, and so is its
+  bitrate (e.g. a 4K file at 40 Mbit/s streams at 10 at 1080p). Results are
+  kept between 500 and 50,000 kbit/s.
 - **× Source:** the source's bitrate times a number, e.g. 1.5. Values above
   1 make up for H.264 needing more bits than HEVC or AV1 for the same
   quality.
@@ -69,6 +70,42 @@ builds have it), otherwise only video is streamed.
 
 Local files and `http(s)://` links can be streamed. Things mpv opens through
 other means (like `ytdl://` or YouTube links) can't yet.
+
+## Encoding
+
+**Settings → Advanced → Encoding** (the button at the top right) decides how
+your stream's video is made. Changes apply to your stream right away.
+
+| Setting | Choices | `--script-opts` |
+|---|---|---|
+| Video for viewers | **As the file**, **H.264** (default), **H.265**, **AV1** | `mpvlink-format=copy`, `h264`, `h265`, `av1` |
+| Encoder | **Auto** (default), or one of this ffmpeg's encoders for that format | `mpvlink-encoder=libx265` (ffmpeg's name) |
+| Encoder speed | **Faster**, **Balanced** (default), **Better quality** | `mpvlink-speed=fast`, `quality` |
+| Keyframe every | **0.5 s**, **1 s** (default), **2 s**, **4 s** | `mpvlink-keyframes=2` (seconds) |
+| Largest size sent | **Source**, **1440p**, **1080p** (default), **720p**, **480p** | `mpvlink-resolution=720`, `source` |
+| Highest frame rate sent | **Source** (default), **60**, **30**, **24** | `mpvlink-fps=30` |
+
+- **H.264** plays for every viewer, whichever version of mpvlink they have.
+  **H.265** and **AV1** give a better picture for the same bitrate, but
+  viewers need this version of mpvlink, and AV1 takes the most work to encode
+  (in software, SVT-AV1; NVENC, Quick Sync and AMF on recent GPUs).
+- **As the file** sends the file's own video, unchanged, when it's H.264,
+  H.265 or AV1: no encoding, and the picture is exactly the file's, at its
+  own bitrate (the bitrate setting doesn't apply). The catches: viewers can
+  only start, and recover from lost packets, at the file's keyframes, which
+  can be several seconds apart (so joining, and your seeks, take that long to
+  show up for them); nothing can be drawn into the picture, so viewers get
+  the subtitle tracks instead (see below); and a file in another format
+  (VP9, MPEG-2, …) is encoded as H.264 instead, with a message saying so.
+- **Encoder:** Auto picks the best one this ffmpeg has, hardware first. A
+  chosen encoder that won't start (say, no such GPU) gives way to the next
+  one; if no encoder for the format works, the stream falls back to H.264
+  and a message says so.
+- **Keyframes** are where new viewers start and where a viewer recovers
+  after lost packets: more often means quicker, less often a better picture
+  for the bitrate.
+- **Largest size** and **frame rate** limit what's sent (the video keeps its
+  shape; a slower video isn't sped up), so slow connections can keep up.
 
 ## Subtitles for viewers
 
@@ -94,7 +131,9 @@ and subtitle delay apply. The track you're showing is the one they start with.
   seeks, pauses and speed changes included) while keeping any delay they set
   themselves.
 
-Changing this setting restarts your stream.
+Changing this setting restarts your stream. When the video is sent as the
+file has it (see "Encoding"), viewers always get the tracks: nothing can be
+drawn into it.
 
 ## How it stays in sync
 
@@ -193,8 +232,9 @@ each second.
 - **When text subtitles can't be drawn** (an ffmpeg built without libass, or
   streaming an http(s) link, where ffmpeg would have to download the whole
   file first), viewers get the subtitle line as plain text instead.
-- **New viewers** start at the next keyframe, which comes every second, and a
-  viewer recovers from packet loss the same way.
+- **New viewers** start at the next keyframe, which comes every second (or as
+  set under Encoding; when sending a file as it is, wherever the file has
+  them), and a viewer recovers from packet loss the same way.
 - **HDR videos** are converted to 8-bit without tone mapping, so they look
   washed out.
 - **What you add in mpv** (shaders, filters, your own scaling) isn't part of

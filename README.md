@@ -65,6 +65,9 @@ a display name, then either type a room code and press
 **Join**, or click **Create room** (the new code is copied to your clipboard
 to share).
 
+To move the menu, drag it by its title. It stays where you drop it, at the
+same spot relative to the window whatever its size, also after a restart.
+
 ### Keys
 
 | Key | Action |
@@ -81,8 +84,8 @@ For your own `input.conf`: `script-binding mpvlink/toggle-menu`,
 
 ### Options
 
-Each of these can also be set in the menu (**Settings**, and its **Advanced**
-page). `--script-opts` (or `script-opts-append=` in `mpv.conf`) overrides
+Each of these can also be set in the menu (**Settings**, its **Advanced**
+page, and that page's **Encoding** page). `--script-opts` (or `script-opts-append=` in `mpv.conf`) overrides
 what's saved there:
 
 | Option | Meaning |
@@ -91,6 +94,13 @@ what's saved there:
 | `mpvlink-ffmpeg=/path/to/ffmpeg` | ffmpeg for streaming (default: found automatically) |
 | `mpvlink-kbps=6000` | Bitrate of your stream: kbit/s, `source` (match the video) or e.g. `1.5x` (times the video's); default 6000 |
 | `mpvlink-stats=yes` | Show the statistics panel (a debugging aid) |
+| `mpvlink-format=h265` | Video for viewers: `h264` (default), `h265`, `av1`, or `copy` (the file's own, unencoded) |
+| `mpvlink-encoder=libx265` | Encoder to use first (ffmpeg's name; default: the best one found) |
+| `mpvlink-speed=fast` | Encoder speed: `fast`, `balanced` (default) or `quality` |
+| `mpvlink-keyframes=2` | Seconds between keyframes (default 1) |
+| `mpvlink-resolution=720` | Largest height sent, or `source` (default 1080) |
+| `mpvlink-fps=30` | Highest frame rate sent (default: the source's) |
+| `mpvlink-subtitles=tracks` | Send viewers the subtitle tracks to choose from, rather than drawing yours in |
 | `mpvlink-smoothing=auto` | Smooth playback of streams you watch: `off`, `auto`, or a delay in ms |
 | `mpvlink-stun=stun:host:port` | STUN server, or `no` for none (default: Google's public one) |
 
@@ -98,7 +108,9 @@ what's saved there:
 
 - No TURN relay yet, so two people behind strict NATs or firewalls may not be
   able to connect directly (the signaling works, but no video arrives).
-- Streams are H.264 up to 1080p; HDR is converted without tone mapping.
+- Streams are H.264 up to 1080p by default (H.265, AV1, other sizes or the
+  file's own video can be chosen: see [streaming](docs/streaming.md#encoding));
+  HDR is converted without tone mapping.
 - Subtitles are drawn into the video by default, with your mpv subtitle delay
   and style settings; or viewers get every subtitle track to choose from
   (Settings → Advanced).

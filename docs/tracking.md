@@ -80,9 +80,9 @@ Ctrl+A (see above).
 
 With the statistics panel on (Settings → Advanced), its first lines show what's
 playing for tracking: the show, then the episode and how its list update
-stands. While the episode plays that's "counts at 80% · now 42%, watched 30%";
-afterwards it shows whether the list was updated, was already up to date, or
-the update is queued. It also says when nothing matched (Ctrl+A to pick).
+stands. While the episode plays that's "counts at 80%", with "now 42%, watched
+30%" on the line below; afterwards it shows whether the list was updated, was
+already up to date, or the update is queued. It also says when nothing matched (Ctrl+A to pick).
 
 ## In a room
 

@@ -1,5 +1,6 @@
 //! WebRTC plumbing shared by the mpvlink plugin and the test sender.
 
+pub mod codec;
 pub mod files;
 pub mod h264;
 pub mod peer;

@@ -3,8 +3,8 @@
 
 use crate::files;
 use webrtc::data_channel::{DataChannelEvent, RTCDataChannelState};
-use crate::h264::{insert_before_slices, normalize_start_codes, position_sei};
-use crate::peer::{self, ConnectionState, PeerEvent, h264_codec, new_peer_connection, opus_codec, random_ssrc};
+use crate::codec::{Position, VideoCodec};
+use crate::peer::{self, ConnectionState, PeerEvent, new_peer_connection, opus_codec, random_ssrc};
 use crate::signaling::Signaling;
 use crate::stats::{LinkStats, link_stats};
 use anyhow::{Context, Result, bail};
@@ -30,10 +30,12 @@ pub enum Media {
     Audio,
 }
 
-/// One encoded video frame (Annex B) or Opus packet, shared by all viewers.
+/// One encoded video frame or Opus packet, shared by all viewers.
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub media: Media,
+    /// For video: what it's encoded in (see [`crate::codec`] for the form).
+    pub codec: VideoCodec,
     pub data: Bytes,
     /// For video: decoding can start here.
     pub keyframe: bool,
@@ -42,28 +44,23 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// A video frame from an Annex B access unit. Access unit delimiters are
-    /// dropped: the receiver adds its own after each frame.
+    /// An H.264 frame (Annex B).
     pub fn new(annex_b: &[u8], keyframe: bool, duration: Duration) -> Self {
-        let data = normalize_start_codes(annex_b, &[NAL_ACCESS_UNIT_DELIMITER]);
-        Self { media: Media::Video, data, keyframe, duration }
+        Self::video(VideoCodec::H264, annex_b, keyframe, duration, None)
     }
 
-    /// A video frame that's at `position` seconds in the streamed file
-    /// (receivers can read it with [`crate::h264::read_position`]).
-    pub fn video_at(annex_b: &[u8], keyframe: bool, duration: Duration, position: f64) -> Self {
-        let frame = Self::new(annex_b, keyframe, duration);
-        let data = insert_before_slices(&frame.data, &position_sei(position));
-        Self { data, ..frame }
+    /// A video frame in `codec`; `position`: where it is in the streamed
+    /// file (receivers read it with [`VideoCodec::read_position`]).
+    pub fn video(codec: VideoCodec, frame: &[u8], keyframe: bool, duration: Duration, position: Option<Position>) -> Self {
+        Self { media: Media::Video, codec, data: codec.prepare(frame, position), keyframe, duration }
     }
 
     /// An Opus packet.
     pub fn audio(packet: &[u8], duration: Duration) -> Self {
-        Self { media: Media::Audio, data: Bytes::copy_from_slice(packet), keyframe: true, duration }
+        let data = Bytes::copy_from_slice(packet);
+        Self { media: Media::Audio, codec: VideoCodec::default(), data, keyframe: true, duration }
     }
 }
-
-const NAL_ACCESS_UNIT_DELIMITER: u8 = 9;
 
 /// Progress messages, for whoever is running the publisher to show or log.
 pub type Log = Arc<dyn Fn(String) + Send + Sync>;
@@ -93,6 +90,8 @@ pub struct Publisher {
     ice_servers: Vec<String>,
     /// Offer an audio track too.
     audio: bool,
+    /// What the video is in (what viewers are offered).
+    codec: VideoCodec,
     log: Log,
     watchers: HashMap<PeerId, Watcher>,
 }
@@ -110,8 +109,23 @@ impl Publisher {
             keyframe_wanted: Arc::new(AtomicBool::new(true)),
             ice_servers,
             audio,
+            codec: VideoCodec::default(),
             log,
             watchers: HashMap::new(),
+        }
+    }
+
+    /// The video is in `codec` from now on. Viewers connected for another
+    /// get a new offer (their connection can only carry the codec it was
+    /// set up for).
+    pub fn set_codec(&mut self, codec: VideoCodec) {
+        if codec == self.codec {
+            return;
+        }
+        self.codec = codec;
+        let watchers: Vec<(PeerId, String)> = self.watchers.iter().map(|(id, w)| (*id, w.name.clone())).collect();
+        for (id, name) in watchers {
+            self.watch(id, &name);
         }
     }
 
@@ -164,6 +178,7 @@ impl Publisher {
             keyframe_wanted: self.keyframe_wanted.clone(),
             ice_servers: self.ice_servers.clone(),
             audio: self.audio,
+            codec: self.codec,
             log: self.log.clone(),
         };
         let log = self.log.clone();
@@ -237,6 +252,7 @@ struct ViewerCtx {
     keyframe_wanted: Arc<AtomicBool>,
     ice_servers: Vec<String>,
     audio: bool,
+    codec: VideoCodec,
     log: Log,
 }
 
@@ -277,11 +293,11 @@ fn local_track(kind: RtpCodecKind, id: &str, codec: rtc::rtp_transceiver::rtp_se
 /// Offer our video to one viewer, then forward encoded frames to them until
 /// they leave or the connection fails.
 async fn serve_viewer(ctx: ViewerCtx, mut answers: mpsc::UnboundedReceiver<String>) -> Result<()> {
-    let (pc, mut events) = new_peer_connection(&ctx.ice_servers).await?;
+    let (pc, mut events) = new_peer_connection(&ctx.ice_servers, &[ctx.codec]).await?;
     // Created before the offer, so the offer includes it.
     let channel = pc.create_data_channel(files::LABEL, None).await?;
 
-    let (video_track, video_ssrc) = local_track(RtpCodecKind::Video, "video", h264_codec())?;
+    let (video_track, video_ssrc) = local_track(RtpCodecKind::Video, "video", ctx.codec.rtp_codec())?;
     let video_sender = pc.add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal>).await?;
     let audio = if ctx.audio {
         let (track, ssrc) = local_track(RtpCodecKind::Audio, "audio", opus_codec())?;
@@ -377,6 +393,9 @@ async fn serve_viewer(ctx: ViewerCtx, mut answers: mpsc::UnboundedReceiver<Strin
                         audio.write(frame).await?;
                     }
                 }
+                // From before a codec change (this viewer is about to get a
+                // new offer): this connection can't carry it.
+                Ok(frame) if frame.codec != ctx.codec => {}
                 Ok(frame) => {
                     if waiting_for_keyframe && !frame.keyframe {
                         continue;

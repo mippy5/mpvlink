@@ -4,7 +4,8 @@ use anyhow::{Context, Result};
 use rtc::interceptor::Registry;
 use rtc::peer_connection::configuration::RTCConfigurationBuilder;
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
-use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine};
+use crate::codec::VideoCodec;
+use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_OPUS, MediaEngine};
 use rtc::peer_connection::transport::RTCIceServer;
 use rtc::rtp_transceiver::PayloadType;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
@@ -24,25 +25,13 @@ pub use webrtc::peer_connection::RTCPeerConnectionState as ConnectionState;
 /// (fine on a LAN or the same machine).
 pub const DEFAULT_STUN_SERVER: &str = "stun:stun.l.google.com:19302";
 
-/// We only offer one codec per kind, so both sides agree on fixed payload types.
-pub const H264_PAYLOAD_TYPE: PayloadType = 102;
+/// Fixed payload types, so both sides agree on them (video: see
+/// [`VideoCodec::payload_type`]).
 pub const OPUS_PAYLOAD_TYPE: PayloadType = 111;
 
 /// How long to wait for ICE gathering before sending whatever candidates we
 /// have. Host candidates are instant; this bounds the wait on slow STUN.
 const GATHER_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// H.264 Constrained Baseline, packetization-mode 1: no B-frames (no
-/// reordering delay) and what browsers expect, should one ever join.
-pub fn h264_codec() -> RTCRtpCodec {
-    RTCRtpCodec {
-        mime_type: MIME_TYPE_H264.to_owned(),
-        clock_rate: 90_000,
-        channels: 0,
-        sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
-        rtcp_feedback: vec![],
-    }
-}
 
 /// Opus, 48 kHz stereo (the RTP clock is always 48 kHz for Opus).
 pub fn opus_codec() -> RTCRtpCodec {
@@ -87,16 +76,20 @@ impl PeerConnectionEventHandler for Forwarder {
     }
 }
 
-/// Create a peer connection that can send or receive H.264 video and Opus
+/// Create a peer connection that can send or receive video in `video`
+/// (a sender lists the one it sends; a viewer, all it can play) and Opus
 /// audio. Must be called inside a Tokio runtime.
 pub async fn new_peer_connection(
     ice_servers: &[String],
+    video: &[VideoCodec],
 ) -> Result<(impl PeerConnection, mpsc::UnboundedReceiver<PeerEvent>)> {
     let mut media_engine = MediaEngine::default();
-    media_engine.register_codec(
-        RTCRtpCodecParameters { rtp_codec: h264_codec(), payload_type: H264_PAYLOAD_TYPE },
-        RtpCodecKind::Video,
-    )?;
+    for codec in video {
+        media_engine.register_codec(
+            RTCRtpCodecParameters { rtp_codec: codec.rtp_codec(), payload_type: codec.payload_type() },
+            RtpCodecKind::Video,
+        )?;
+    }
     media_engine.register_codec(
         RTCRtpCodecParameters { rtp_codec: opus_codec(), payload_type: OPUS_PAYLOAD_TYPE },
         RtpCodecKind::Audio,

@@ -29,6 +29,15 @@ pub struct Profile {
     pub viewer_subtitles: String,
     /// STUN server URL, `no` for none; empty means the default.
     pub stun: String,
+    /// Where the menu was dragged to (`menu::Placement`); empty: centered.
+    pub menu_position: String,
+    /// How the stream's video is made (see `encoding`); empty: the default.
+    pub video_format: String,
+    pub encoder: String,
+    pub encoder_speed: String,
+    pub keyframes: String,
+    pub max_resolution: String,
+    pub max_fps: String,
 }
 
 impl Profile {
@@ -66,6 +75,13 @@ impl Profile {
                 "stats" => profile.stats = value,
                 "viewer_subtitles" => profile.viewer_subtitles = value,
                 "stun" => profile.stun = value,
+                "menu_position" => profile.menu_position = value,
+                "video_format" => profile.video_format = value,
+                "encoder" => profile.encoder = value,
+                "encoder_speed" => profile.encoder_speed = value,
+                "keyframes" => profile.keyframes = value,
+                "max_resolution" => profile.max_resolution = value,
+                "max_fps" => profile.max_fps = value,
                 _ => {}
             }
         }
@@ -86,6 +102,13 @@ impl Profile {
             ("stats", &self.stats),
             ("viewer_subtitles", &self.viewer_subtitles),
             ("stun", &self.stun),
+            ("menu_position", &self.menu_position),
+            ("video_format", &self.video_format),
+            ("encoder", &self.encoder),
+            ("encoder_speed", &self.encoder_speed),
+            ("keyframes", &self.keyframes),
+            ("max_resolution", &self.max_resolution),
+            ("max_fps", &self.max_fps),
         ] {
             let value = clean(value);
             if !value.is_empty() {
@@ -111,6 +134,13 @@ mod tests {
             stats: "on".into(),
             viewer_subtitles: "tracks".into(),
             stun: "stun:stun.example.com:3478".into(),
+            menu_position: "0.2500,1.0000".into(),
+            video_format: "av1".into(),
+            encoder: "libsvtav1".into(),
+            encoder_speed: "quality".into(),
+            keyframes: "2".into(),
+            max_resolution: "720".into(),
+            max_fps: "30".into(),
         };
         assert_eq!(Profile::parse(&p.serialize()), p);
         let no_server = Profile { display_name: "Ana".into(), ..Default::default() };

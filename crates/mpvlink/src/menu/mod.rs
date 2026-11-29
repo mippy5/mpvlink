@@ -6,11 +6,13 @@
 //! plugin feeds it input and draws whatever `render` returns.
 
 mod advanced;
+mod encoding;
 mod join;
 mod picker;
 mod settings;
 
 pub use advanced::{AdvancedContext, AdvancedMenu, AdvancedValues};
+pub use encoding::{EncodingContext, EncodingMenu};
 pub use picker::PickerMenu;
 pub use join::JoinMenu;
 pub use settings::{SettingsContext, SettingsField, SettingsMenu, SettingsValues};
@@ -75,6 +77,12 @@ pub enum Action {
     CloseAdvanced,
     /// Save the advanced settings and go back to the settings page.
     SaveAdvanced { values: AdvancedValues },
+    /// Switch from the advanced page to the encoding page.
+    OpenEncoding,
+    /// Back to the advanced page without saving.
+    CloseEncoding,
+    /// Save the encoding settings and go back to the advanced page.
+    SaveEncoding { values: crate::encoding::EncodingValues },
     /// Match picker: search AniList for `query`.
     SearchShows { query: String },
     /// Match picker: what's playing is this show (None: don't track it).
@@ -96,6 +104,40 @@ pub enum Hit {
     /// The small button at the top right (Settings / Advanced).
     Header,
     Field(usize),
+}
+
+/// Where the menu panel sits: how far across the space left around it, 0
+/// (left/top edge) to 1 (right/bottom edge). Fractions rather than pixels,
+/// so a dragged menu stays in the same place at any window size or
+/// resolution, and always on screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Default for Placement {
+    /// Centered.
+    fn default() -> Self {
+        Self { x: 0.5, y: 0.5 }
+    }
+}
+
+impl Placement {
+    fn clamped(self) -> Self {
+        let c = |v: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.5 };
+        Self { x: c(self.x), y: c(self.y) }
+    }
+
+    /// As saved: `0.250,0.700`. Empty (or unreadable): centered.
+    pub fn parse(text: &str) -> Self {
+        let parsed = text.split_once(',').and_then(|(x, y)| Some(Self { x: x.trim().parse().ok()?, y: y.trim().parse().ok()? }));
+        parsed.unwrap_or_default().clamped()
+    }
+
+    pub fn to_saved(self) -> String {
+        if self == Self::default() { String::new() } else { format!("{:.4},{:.4}", self.x, self.y) }
+    }
 }
 
 /// Positions of everything, in overlay (virtual) pixels. Every page uses the
@@ -126,8 +168,15 @@ impl Layout {
     const FIELD_TO_BUTTONS: f64 = 44.0;
     const BUTTON_H: f64 = 44.0;
 
-    /// Build a layout with `fields` text fields for an OSD of `osd_w` x `osd_h` real pixels.
+    /// Build a layout with `fields` text fields for an OSD of `osd_w` x `osd_h` real pixels,
+    /// the panel centered.
+    #[cfg(test)]
     pub fn new(osd_w: f64, osd_h: f64, fields: usize) -> Self {
+        Self::placed(osd_w, osd_h, fields, Placement::default())
+    }
+
+    /// The same, with the panel where it was dragged to.
+    pub fn placed(osd_w: f64, osd_h: f64, fields: usize, place: Placement) -> Self {
         let (osd_w, osd_h) = if osd_w > 0.0 && osd_h > 0.0 { (osd_w, osd_h) } else { (1280.0, 720.0) };
         let panel_h = Self::FIRST_FIELD_Y
             + Self::FIELD_PITCH * fields.saturating_sub(1) as f64
@@ -140,9 +189,10 @@ impl Layout {
         // narrow windows, and for pages with many fields.
         let res_y = 720.0_f64.max((Self::PANEL_W + 64.0) * osd_h / osd_w).max(panel_h + 40.0).round();
         let res_x = (res_y * osd_w / osd_h).round();
+        let place = place.clamped();
         let panel = Rect::new(
-            ((res_x - Self::PANEL_W) / 2.0).round(),
-            ((res_y - panel_h) / 2.0).round(),
+            ((res_x - Self::PANEL_W) * place.x).round(),
+            ((res_y - panel_h) * place.y).round(),
             Self::PANEL_W,
             panel_h,
         );
@@ -166,6 +216,27 @@ impl Layout {
 
     fn field(&self, i: usize) -> Rect {
         self.fields[i]
+    }
+
+    /// The top-left corner of the panel.
+    pub fn panel_origin(&self) -> (f64, f64) {
+        (self.panel.x, self.panel.y)
+    }
+
+    /// Whether the menu can be dragged from here: the panel's heading
+    /// (title and subtitle), apart from the button up there.
+    pub fn drag_handle(&self, pos: (f64, f64)) -> bool {
+        let heading = Rect::new(self.panel.x, self.panel.y, self.panel.w, Self::FIRST_FIELD_Y - 34.0);
+        heading.contains(pos) && !self.header.contains(pos)
+    }
+
+    /// Where the panel is when its top-left corner is at `origin` (kept on
+    /// screen), as a placement that holds at any window size.
+    pub fn placement_at(&self, origin: (f64, f64)) -> Placement {
+        let free = |total: u32, size: f64| (total as f64 - size).max(0.0);
+        let (free_x, free_y) = (free(self.res_x, self.panel.w), free(self.res_y, self.panel.h));
+        let fraction = |offset: f64, free: f64| if free > 0.0 { offset / free } else { 0.5 };
+        Placement { x: fraction(origin.0, free_x), y: fraction(origin.1, free_y) }.clamped()
     }
 
     /// Convert a mouse position in real OSD pixels to overlay pixels.
@@ -329,6 +400,8 @@ pub struct Menu {
     join: JoinMenu,
     settings: Option<SettingsMenu>,
     advanced: Option<AdvancedMenu>,
+    /// Opened from the advanced page.
+    encoding: Option<EncodingMenu>,
     /// The AniList match picker: opened on its own (from playback), on top
     /// of everything while it's open.
     picker: Option<PickerMenu>,
@@ -337,11 +410,12 @@ pub struct Menu {
 /// Forward a call to whichever page is showing.
 macro_rules! page {
     ($self:ident.$method:ident($($arg:expr),*)) => {
-        match (&mut $self.picker, &mut $self.advanced, &mut $self.settings) {
-            (Some(picker), _, _) => picker.$method($($arg),*),
-            (None, Some(advanced), _) => advanced.$method($($arg),*),
-            (None, None, Some(settings)) => settings.$method($($arg),*),
-            (None, None, None) => $self.join.$method($($arg),*),
+        match (&mut $self.picker, &mut $self.encoding, &mut $self.advanced, &mut $self.settings) {
+            (Some(picker), _, _, _) => picker.$method($($arg),*),
+            (None, Some(encoding), _, _) => encoding.$method($($arg),*),
+            (None, None, Some(advanced), _) => advanced.$method($($arg),*),
+            (None, None, None, Some(settings)) => settings.$method($($arg),*),
+            (None, None, None, None) => $self.join.$method($($arg),*),
         }
     };
 }
@@ -350,7 +424,7 @@ impl Menu {
     /// `needs_server`: no signaling server is set yet, so joining waits
     /// until one is (the join page sends people to Settings).
     pub fn new(name: &str, needs_server: bool) -> Self {
-        Self { join: JoinMenu::new(name, needs_server), settings: None, advanced: None, picker: None }
+        Self { join: JoinMenu::new(name, needs_server), settings: None, advanced: None, encoding: None, picker: None }
     }
 
     /// Show the AniList match picker; the search it opens with.
@@ -392,6 +466,7 @@ impl Menu {
     pub fn close_settings(&mut self) {
         self.settings = None;
         self.advanced = None;
+        self.encoding = None;
     }
 
     /// Show the advanced page with the saved `values` ("" = default).
@@ -404,6 +479,19 @@ impl Menu {
     /// Back to the settings page.
     pub fn close_advanced(&mut self) {
         self.advanced = None;
+        self.encoding = None;
+    }
+
+    /// Show the encoding page with the saved `values` ("" = default).
+    pub fn open_encoding(&mut self, values: &crate::encoding::EncodingValues, context: EncodingContext) {
+        if self.advanced.is_some() {
+            self.encoding = Some(EncodingMenu::new(values, context));
+        }
+    }
+
+    /// Back to the advanced page.
+    pub fn close_encoding(&mut self) {
+        self.encoding = None;
     }
 
     pub fn in_settings(&self) -> bool {
@@ -414,6 +502,9 @@ impl Menu {
     pub fn field_count(&self) -> usize {
         if self.picker.is_some() {
             return PickerMenu::FIELDS;
+        }
+        if self.encoding.is_some() {
+            return EncodingMenu::FIELDS;
         }
         match (&self.advanced, &self.settings) {
             (Some(_), _) => AdvancedMenu::FIELDS,
@@ -453,6 +544,9 @@ impl Menu {
         if self.picker.is_some() {
             return Action::None;
         }
+        if let Some(e) = self.encoding.as_mut() {
+            return e.arrow(by);
+        }
         self.advanced.as_mut().map_or(Action::None, |a| a.arrow(by))
     }
 
@@ -467,6 +561,9 @@ impl Menu {
         if self.picker.is_some() {
             return Action::Close;
         }
+        if self.encoding.is_some() {
+            return Action::CloseEncoding;
+        }
         match (&self.advanced, &self.settings) {
             (Some(_), _) => Action::CloseAdvanced,
             (None, Some(_)) => Action::CloseSettings,
@@ -478,6 +575,9 @@ impl Menu {
         let hit = layout.hit(pos);
         if let Some(picker) = self.picker.as_mut() {
             return picker.click(hit, pos, layout);
+        }
+        if let Some(encoding) = self.encoding.as_mut() {
+            return encoding.click(hit, pos, layout);
         }
         match (&mut self.advanced, &mut self.settings) {
             (Some(advanced), _) => advanced.click(hit, pos, layout),
@@ -491,6 +591,9 @@ impl Menu {
         if let Some(picker) = self.picker.as_mut() {
             return picker.hover(hit, pos, layout);
         }
+        if let Some(encoding) = self.encoding.as_mut() {
+            return encoding.hover(hit);
+        }
         match (&mut self.advanced, &mut self.settings) {
             (Some(advanced), _) => advanced.hover(hit),
             (None, Some(settings)) => settings.hover(hit),
@@ -501,6 +604,9 @@ impl Menu {
     fn caret(&self) -> &Caret {
         if let Some(p) = &self.picker {
             return &p.caret;
+        }
+        if let Some(e) = &self.encoding {
+            return &e.caret;
         }
         match (&self.advanced, &self.settings) {
             (Some(a), _) => &a.caret,
@@ -520,6 +626,9 @@ impl Menu {
     pub fn render(&self, layout: &Layout) -> String {
         if let Some(p) = &self.picker {
             return p.render(layout);
+        }
+        if let Some(e) = &self.encoding {
+            return e.render(layout);
         }
         match (&self.advanced, &self.settings) {
             (Some(a), _) => a.render(layout),
@@ -555,6 +664,34 @@ mod tests {
     }
 
     #[test]
+    fn dragging_places_the_panel_at_any_size() {
+        let l = Layout::new(1280.0, 720.0, 2);
+        let handle = (l.panel.x + 40.0, l.panel.y + 40.0);
+        assert!(l.drag_handle(handle));
+        assert!(!l.drag_handle(l.header.center()), "the header button still clicks");
+        assert!(!l.drag_handle(l.field(0).center()));
+
+        // Dragged to the top-left corner (and past it: kept on screen).
+        let place = l.placement_at((-50.0, -50.0));
+        assert_eq!(place, Placement { x: 0.0, y: 0.0 });
+        let moved = Layout::placed(1280.0, 720.0, 2, place);
+        assert_eq!(moved.panel_origin(), (0.0, 0.0));
+
+        // Three quarters across: the same spot in a much bigger window.
+        let place = l.placement_at(((l.res_x as f64 - l.panel.w) * 0.75, 0.0));
+        let big = Layout::placed(3840.0, 2160.0, 2, place);
+        let small = Layout::placed(1280.0, 720.0, 2, place);
+        let across = |l: &Layout| l.panel.x / (l.res_x as f64 - l.panel.w);
+        assert!((across(&big) - 0.75).abs() < 0.01 && (across(&small) - 0.75).abs() < 0.01);
+
+        assert_eq!(Placement::parse(&place.to_saved()), Placement { x: 0.75, y: 0.0 });
+        assert_eq!(Placement::parse(""), Placement::default());
+        assert_eq!(Placement::parse("junk"), Placement::default());
+        assert_eq!(Placement::parse("5,-1"), Placement { x: 1.0, y: 0.0 });
+        assert_eq!(Placement::default().to_saved(), "");
+    }
+
+    #[test]
     fn settings_page_round_trip_keeps_join_fields() {
         let mut m = Menu::new("Ana", false);
         m.insert("room1");
@@ -565,6 +702,10 @@ mod tests {
         m.insert("/x"); // goes to the settings field, not the room code
         m.open_advanced(&AdvancedValues::default(), AdvancedContext::default());
         assert_eq!(m.field_count(), 6);
+        m.open_encoding(&Default::default(), EncodingContext::default());
+        assert_eq!(m.field_count(), 6);
+        assert_eq!(m.escape(), Action::CloseEncoding);
+        m.close_encoding();
         assert_eq!(m.escape(), Action::CloseAdvanced);
         m.close_advanced();
         assert_eq!(m.escape(), Action::CloseSettings);
