@@ -5,7 +5,7 @@
 //!
 //! Pure drawing (no mpv calls), from a [`Telemetry`] snapshot.
 
-use crate::ass::{Ass, Color, Rect, TextStyle, escape};
+use crate::ass::{Ass, Color, Rect, TextStyle, elide, escape, squeeze_to_fit};
 use crate::menu::{ACCENT, TEXT, TEXT_FAINT, TEXT_MUTED, WARNING};
 use crate::telemetry::{FRAME_HISTORY, RATE_HISTORY, Streaming, Telemetry, Watching};
 use crate::tracking::{ListState, PICK_KEY, Tracking};
@@ -28,6 +28,8 @@ const LABEL_H: f64 = 18.0;
 const GRAPH_H: f64 = 46.0;
 const GAP: f64 = 8.0;
 const TEXT_SIZE: f64 = 13.0;
+/// The narrowest a line is squeezed (percent) before it's shortened instead.
+const MIN_SQUEEZE: f64 = 85.0;
 /// Viewers listed by name; the rest are summarized.
 const MAX_VIEWERS: usize = 4;
 
@@ -69,8 +71,11 @@ pub fn render(t: &Telemetry, tracking: Option<&Tracking>, osd_w: f64, osd_h: f64
 
     let mut y = frame.y + PAD_Y + HEADER_H;
     for (text, color) in &lines {
-        let style = TextStyle { align: 4, size: TEXT_SIZE, color: *color, clip: Some(inner), ..Default::default() };
-        ass.text(inner.x, y + LINE_H / 2.0, &style, &escape(text));
+        // Fonts differ in width (see ass::text_width): fit each line in.
+        let scale_x = squeeze_to_fit(text, TEXT_SIZE, inner.w, MIN_SQUEEZE);
+        let text = elide(text, TEXT_SIZE * scale_x / 100.0, inner.w);
+        let style = TextStyle { align: 4, size: TEXT_SIZE, color: *color, clip: Some(inner), scale_x, ..Default::default() };
+        ass.text(inner.x, y + LINE_H / 2.0, &style, &escape(&text));
         y += LINE_H;
     }
     for graph in &graphs {

@@ -131,8 +131,8 @@ impl VideoCodec {
     /// and (if given) its position added where decoders ignore it.
     pub fn prepare(self, frame: &[u8], position: Option<Position>) -> Bytes {
         let mut out = BytesMut::with_capacity(frame.len() + 64);
-        let extra = position.map(|p| self.position_unit(p));
-        let mut inserted = extra.is_none();
+        let extra = position.map(|p| self.position_units(p)).unwrap_or_default();
+        let mut inserted = extra.is_empty();
         match self {
             Self::H264 | Self::H265 => {
                 for nal in nal_units(frame) {
@@ -145,8 +145,10 @@ impl VideoCodec {
                     }
                     // SEI goes before the picture's first slice.
                     if picture && !inserted {
-                        out.put_slice(START_CODE);
-                        out.put_slice(extra.as_deref().unwrap_or_default());
+                        for unit in &extra {
+                            out.put_slice(START_CODE);
+                            out.put_slice(unit);
+                        }
                         inserted = true;
                     }
                     out.put_slice(START_CODE);
@@ -160,7 +162,7 @@ impl VideoCodec {
                     }
                     // Metadata goes before the frame (after the sequence header).
                     if matches!(obu.kind, OBU_FRAME | OBU_FRAME_HEADER | OBU_TILE_GROUP) && !inserted {
-                        out.put_slice(extra.as_deref().unwrap_or_default());
+                        extra.iter().for_each(|unit| out.put_slice(unit));
                         inserted = true;
                     }
                     out.put_slice(obu.whole);
@@ -182,14 +184,20 @@ impl VideoCodec {
         }
     }
 
-    /// The NAL unit (H.264, H.265; without start code) or OBU (AV1) that
-    /// carries `position`.
-    fn position_unit(self, position: Position) -> Vec<u8> {
+    /// The NAL units (H.264, H.265; without start code) or OBU (AV1) that
+    /// carry `position`.
+    fn position_units(self, position: Position) -> Vec<Vec<u8>> {
         match self {
-            // SEI: user data unregistered (5), our UUID.
-            Self::H264 => [&[6u8][..], &escape(&sei_rbsp(position))].concat(),
+            // SEI: user data unregistered (5), our UUID. Then the shown time
+            // alone, as v0.1.4 and older read it (they need exactly that
+            // size, and take the first SEI they can read; this reader takes
+            // the first, full one).
+            Self::H264 => vec![
+                [&[6u8][..], &escape(&sei_rbsp(&position.encode()))].concat(),
+                [&[6u8][..], &escape(&sei_rbsp(&position.encode_legacy()))].concat(),
+            ],
             // Prefix SEI (39), layer 0, temporal id 1.
-            Self::H265 => [&[39 << 1, 1][..], &escape(&sei_rbsp(position))].concat(),
+            Self::H265 => vec![[&[39 << 1, 1][..], &escape(&sei_rbsp(&position.encode()))].concat()],
             // Metadata: ITU-T T.35 (decoders pass on providers they don't
             // know without complaint, unlike unregistered metadata types).
             Self::Av1 => {
@@ -200,7 +208,7 @@ impl VideoCodec {
                 let mut obu = vec![(OBU_METADATA << 3) | 0x02];
                 put_leb128(&mut obu, payload.len());
                 obu.extend(payload);
-                obu
+                vec![obu]
             }
         }
     }
@@ -248,6 +256,12 @@ impl Position {
         [&POSITION_UUID[..], &self.shown.to_be_bytes(), &self.decoded.to_be_bytes(), &self.run.to_be_bytes()].concat()
     }
 
+    /// The UUID and the shown time only: the form v0.1.4 and older send
+    /// and read.
+    fn encode_legacy(self) -> Vec<u8> {
+        [&POSITION_UUID[..], &self.shown.to_be_bytes()].concat()
+    }
+
     /// From the UUID on. (Older senders had only the one time.)
     fn decode(data: &[u8]) -> Option<Self> {
         let rest = data.strip_prefix(POSITION_UUID.as_slice())?;
@@ -258,10 +272,9 @@ impl Position {
     }
 }
 
-/// The SEI payload (user data unregistered) carrying `position`, with
+/// The SEI payload (user data unregistered) carrying `payload`, with
 /// trailing bits; not yet escaped.
-fn sei_rbsp(position: Position) -> Vec<u8> {
-    let payload = position.encode();
+fn sei_rbsp(payload: &[u8]) -> Vec<u8> {
     let mut rbsp = vec![5, payload.len() as u8];
     rbsp.extend(payload);
     rbsp.push(0x80);
@@ -649,6 +662,23 @@ mod tests {
         sei.push(0x80);
         let frame = [&[0u8, 0, 0, 1, 6][..], &escape(&sei), &[0, 0, 0, 1, 0x65, 1]].concat();
         assert_eq!(VideoCodec::H264.read_position(&frame), Some(Position::at(2.5)));
+    }
+
+    #[test]
+    fn older_viewers_still_read_the_shown_time() {
+        // v0.1.4's reader: the first SEI whose message is exactly UUID + f64.
+        fn v014_read(annex_b: &[u8]) -> Option<f64> {
+            nal_units(annex_b).filter(|nal| nal[0] & 0x1F == 6).find_map(|nal| {
+                let rbsp = unescape(&nal[1..]);
+                let rest = rbsp.strip_prefix(&[5, 24])?;
+                let value = rest.strip_prefix(POSITION_UUID.as_slice())?;
+                Some(f64::from_be_bytes(value.get(..8)?.try_into().ok()?))
+            })
+        }
+        let p = Position { shown: 42.5, decoded: 42.0, run: 3 };
+        let sent = VideoCodec::H264.prepare(H264_IDR, Some(p));
+        assert_eq!(v014_read(&sent), Some(42.5));
+        assert_eq!(VideoCodec::H264.read_position(&sent), Some(p), "the full one comes first");
     }
 
     #[test]

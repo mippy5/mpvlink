@@ -69,6 +69,32 @@ impl Mpv {
         value.ok_or_else(|| "command did not return a string".to_string())
     }
 
+    /// Run a command that returns a map of numbers (such as `osd-overlay`
+    /// with `compute_bounds`), as (key, value) pairs.
+    pub fn command_numbers(&self, args: &[&str]) -> Result<Vec<(String, f64)>> {
+        let args = CArgs::new(args)?;
+        let mut node = mpv_node { u: mpv_node_u { ptr: ptr::null_mut() }, format: MPV_FORMAT_NONE };
+        check(unsafe { mpv_command_ret(self.ctx, args.ptrs(), &mut node) })?;
+        let mut out = Vec::new();
+        if node.format == MPV_FORMAT_NODE_MAP {
+            // SAFETY: a map node's list has `num` values and keys.
+            unsafe {
+                let list = &*node.u.list;
+                for i in 0..list.num.max(0) as usize {
+                    let value = &*list.values.add(i);
+                    let number = match value.format {
+                        MPV_FORMAT_INT64 => value.u.int64 as f64,
+                        MPV_FORMAT_DOUBLE => value.u.double_,
+                        _ => continue,
+                    };
+                    out.push((cstr_to_string(*list.keys.add(i)), number));
+                }
+            }
+        }
+        unsafe { mpv_free_node_contents(&mut node) };
+        Ok(out)
+    }
+
     /// Expand mpv path prefixes like `~~state/` (see "Paths" in the mpv manual).
     ///
     /// Returns None unless the result is absolute: with --no-config there is no

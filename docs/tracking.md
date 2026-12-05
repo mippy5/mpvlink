@@ -8,8 +8,8 @@ has signed in gets their own list updated.
 
 ## Signing in
 
-1. Open the menu (`Ctrl+j`), then **Settings**.
-2. Click the **AniList** field and press **Get code**. AniList opens in your
+1. Open the menu (`Ctrl+j`), then settings (the gear at the top right).
+2. Scroll down to **AniList**, click its field and press **Get code**. AniList opens in your
    browser and asks you to approve mpvlink.
 3. AniList then shows a long code. Copy it, paste it into the field
    (`Cmd+V` / `Ctrl+V`) and press **Save**.
@@ -78,7 +78,7 @@ Ctrl+A (see above).
 
 ## In the statistics panel
 
-With the statistics panel on (Settings → Advanced), its first lines show what's
+With the statistics panel on (Settings → Watching), its first lines show what's
 playing for tracking: the show, then the episode and how its list update
 stands. While the episode plays that's "counts at 80%", with "now 42%, watched
 30%" on the line below; afterwards it shows whether the list was updated, was

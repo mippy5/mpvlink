@@ -4,6 +4,7 @@
 //! virtual resolution (PlayResX/PlayResY) and positioned from the top-left.
 
 use std::fmt::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Rect {
@@ -28,6 +29,13 @@ impl Rect {
 
     pub fn grow(&self, by: f64) -> Rect {
         Rect::new(self.x - by, self.y - by, self.w + 2.0 * by, self.h + 2.0 * by)
+    }
+
+    /// The part inside both (zero-sized if they don't overlap).
+    pub fn intersect(&self, other: Rect) -> Rect {
+        let (x0, y0) = (self.x.max(other.x), self.y.max(other.y));
+        let (x1, y1) = ((self.x + self.w).min(other.x + other.w), (self.y + self.h).min(other.y + other.h));
+        Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
     }
 }
 
@@ -71,6 +79,8 @@ pub struct TextStyle<'a> {
     pub font: Option<&'a str>,
     /// Only draw the part of the text inside this rectangle.
     pub clip: Option<Rect>,
+    /// Horizontal scale in percent (100 = as the font is).
+    pub scale_x: f64,
 }
 
 impl Default for TextStyle<'_> {
@@ -83,6 +93,7 @@ impl Default for TextStyle<'_> {
             spacing: 0.0,
             font: None,
             clip: None,
+            scale_x: 100.0,
         }
     }
 }
@@ -90,6 +101,8 @@ impl Default for TextStyle<'_> {
 #[derive(Default)]
 pub struct Ass {
     out: String,
+    /// Everything drawn is cut to this rectangle, while it's set.
+    clip: Option<Rect>,
 }
 
 impl Ass {
@@ -99,6 +112,20 @@ impl Ass {
 
     pub fn finish(self) -> String {
         self.out
+    }
+
+    /// Cut everything drawn from now on to `clip` (None: draw it all).
+    pub fn set_clip(&mut self, clip: Option<Rect>) {
+        self.clip = clip;
+    }
+
+    /// The `\clip` tag for `clip` (or the one set), if any.
+    fn clip_tag(&self, clip: Option<Rect>) -> String {
+        let clip = match (clip, self.clip) {
+            (Some(a), Some(b)) => Some(a.intersect(b)),
+            (a, b) => a.or(b),
+        };
+        clip.map_or_else(String::new, |c| format!(r"\clip({:.0},{:.0},{:.0},{:.0})", c.x, c.y, c.x + c.w, c.y + c.h))
     }
 
     fn start_event(&mut self) {
@@ -111,9 +138,10 @@ impl Ass {
     pub fn rect(&mut self, r: Rect, radius: f64, fill: Color, outline: Option<(f64, Color)>, blur: f64) {
         self.start_event();
         let (bord, bcolor) = outline.unwrap_or((0.0, fill));
+        let clip = self.clip_tag(None);
         let _ = write!(
             self.out,
-            r"{{\an7\pos(0,0)\shad0\blur{blur}\bord{bord}\1c{}\1a{}\3c{}\3a{}\p1}}{}{{\p0}}",
+            r"{{\an7\pos(0,0)\shad0\blur{blur}\bord{bord}\1c{}\1a{}\3c{}\3a{}{clip}\p1}}{}{{\p0}}",
             fill.bgr(),
             fill.alpha(),
             bcolor.bgr(),
@@ -125,9 +153,10 @@ impl Ass {
     /// A filled shape from ASS drawing commands (e.g. `m 0 0 l 10 5 l 0 10`).
     pub fn shape(&mut self, path: &str, fill: Color) {
         self.start_event();
+        let clip = self.clip_tag(None);
         let _ = write!(
             self.out,
-            r"{{\an7\pos(0,0)\shad0\blur0\bord0\1c{}\1a{}\p1}}{path}{{\p0}}",
+            r"{{\an7\pos(0,0)\shad0\blur0\bord0\1c{}\1a{}{clip}\p1}}{path}{{\p0}}",
             fill.bgr(),
             fill.alpha(),
         );
@@ -150,12 +179,74 @@ impl Ass {
         if let Some(font) = style.font {
             let _ = write!(self.out, r"\fn{font}");
         }
-        if let Some(c) = style.clip {
-            let _ = write!(self.out, r"\clip({:.0},{:.0},{:.0},{:.0})", c.x, c.y, c.x + c.w, c.y + c.h);
+        if style.scale_x != 100.0 {
+            let _ = write!(self.out, r"\fscx{:.0}", style.scale_x);
         }
+        let clip = self.clip_tag(style.clip);
+        self.out.push_str(&clip);
         self.out.push('}');
         self.out.push_str(body);
     }
+}
+
+/// How much wider mpv's OSD font draws than [`estimated_width`] guesses
+/// (f64 bits; 1.0 until measured). Fonts differ a lot (the platform's
+/// default, or whatever `osd-font` the viewer set), so lib.rs measures it.
+static FONT_WIDTH: AtomicU64 = AtomicU64::new(0x3FF0_0000_0000_0000);
+
+/// Set the measured font width factor (see [`FONT_WIDTH`]).
+pub fn set_font_width(factor: f64) {
+    FONT_WIDTH.store(factor.to_bits(), Ordering::Relaxed);
+}
+
+/// Rough rendered width of `text` at font size `size`, for a typical
+/// proportional font (calibrated against mpv's default OSD font on macOS,
+/// erring slightly wide).
+pub fn estimated_width(text: &str, size: f64) -> f64 {
+    text.chars()
+        .map(|c| match c {
+            'i' | 'l' | 'j' | 't' | 'f' | 'I' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' | ' ' => 0.3,
+            'm' | 'w' | 'M' | 'W' => 0.85,
+            'A'..='Z' | '0'..='9' => 0.65,
+            c if c.is_ascii() => 0.52,
+            // CJK, emoji and other wide scripts.
+            c if c >= '\u{1100}' => 1.0,
+            _ => 0.6,
+        })
+        .sum::<f64>()
+        * size
+        * 0.88
+}
+
+/// Rendered width of `text` at `size` in the OSD font: the estimate,
+/// corrected by the measured font width.
+pub fn text_width(text: &str, size: f64) -> f64 {
+    estimated_width(text, size) * f64::from_bits(FONT_WIDTH.load(Ordering::Relaxed))
+}
+
+/// `text`, shortened with an ellipsis if it's wider than `max` at `size`.
+pub fn elide(text: &str, size: f64, max: f64) -> String {
+    if text_width(text, size) <= max {
+        return text.to_string();
+    }
+    let budget = max - text_width("…", size);
+    let mut out = String::new();
+    let mut width = 0.0;
+    for c in text.chars() {
+        width += text_width(c.encode_utf8(&mut [0; 4]), size);
+        if width > budget {
+            break;
+        }
+        out.push(c);
+    }
+    out.trim_end().to_string() + "…"
+}
+
+/// The horizontal scale (percent) that fits `text` into `max` at `size`:
+/// 100 if it fits, else narrower, down to `min`.
+pub fn squeeze_to_fit(text: &str, size: f64, max: f64, min: f64) -> f64 {
+    let width = text_width(text, size);
+    if width <= max { 100.0 } else { (100.0 * max / width).floor().max(min) }
 }
 
 /// An inline span of text with its own colour, for mixing colours on one line.

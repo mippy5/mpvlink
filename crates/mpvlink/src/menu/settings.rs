@@ -1,12 +1,9 @@
-//! The "Settings" page: the signaling server address, the ffmpeg used for
-//! streaming your own videos, and the AniList sign-in for list tracking.
-//! Its "Advanced" button opens the advanced page.
+//! General settings, a group of the settings page: the signaling server
+//! address, the ffmpeg used for streaming your own videos, and the AniList
+//! sign-in for list tracking.
 
-use super::{
-    Action, ButtonKind, Caret, FieldView, Hit, Layout, MONO_FONT, PASTE_HINT, TEXT, TEXT_FAINT, WARNING,
-    draw_button, draw_field, draw_panel,
-};
-use crate::ass::{Ass, TextStyle};
+use super::{Action, Caret, FieldView, Group, MONO_FONT, PASTE_HINT, TEXT, TEXT_FAINT, WARNING, draw_field};
+use crate::ass::{Ass, Color, Rect, TextStyle};
 use mpvlink_proto::validate_server_url;
 
 /// Long enough for any sensible URL or path.
@@ -72,7 +69,7 @@ impl Default for SettingsContext {
     }
 }
 
-pub struct SettingsMenu {
+pub struct GeneralGroup {
     values: [String; 3],
     /// The code saved when the page opened (to tell a new one apart).
     saved_anilist: String,
@@ -80,13 +77,10 @@ pub struct SettingsMenu {
     focus: SettingsField,
     /// A validation error and the field it belongs to.
     error: Option<(SettingsField, String)>,
-    hover: Hit,
-    pub(super) caret: Caret,
+    caret: Caret,
 }
 
-impl SettingsMenu {
-    pub const FIELDS: usize = SettingsField::ALL.len();
-
+impl GeneralGroup {
     pub fn new(values: &SettingsValues, context: SettingsContext) -> Self {
         let mut menu = Self {
             values: Default::default(),
@@ -94,7 +88,6 @@ impl SettingsMenu {
             context,
             focus: SettingsField::Server,
             error: None,
-            hover: Hit::None,
             caret: Caret::new(),
         };
         menu.insert_into(SettingsField::Server, &values.server);
@@ -129,27 +122,64 @@ impl SettingsMenu {
         Action::Redraw
     }
 
-    fn focus(&mut self, f: SettingsField) -> Action {
-        if f == self.focus {
-            return Action::None;
-        }
+    /// Show a problem with a field (found by the plugin, e.g. an ffmpeg that
+    /// doesn't run) and put the cursor there.
+    pub(super) fn reject(&mut self, f: SettingsField, message: String) {
+        self.error = Some((f, message));
         self.focus = f;
         self.caret.touch();
-        Action::Redraw
     }
 
-    pub fn insert(&mut self, text: &str) -> Action {
+    /// Save if the values look valid. Empty means the default.
+    pub(super) fn submit(&mut self) -> Result<SettingsValues, ()> {
+        let server = self.value(SettingsField::Server).trim().to_string();
+        if !server.is_empty()
+            && let Err(problem) = validate_server_url(&server)
+        {
+            self.reject(SettingsField::Server, problem);
+            return Err(());
+        }
+        // Windows' "Copy as path" adds quotes; they're not part of the path.
+        let ffmpeg = self.value(SettingsField::Ffmpeg).trim().trim_matches('"').trim().to_string();
+        let anilist = self.value(SettingsField::AniList).trim().to_string();
+        Ok(SettingsValues { server, ffmpeg, anilist })
+    }
+
+    fn error_for(&self, f: SettingsField) -> Option<&str> {
+        self.error.as_ref().filter(|(ef, _)| *ef == f).map(|(_, m)| m.as_str())
+    }
+}
+
+impl Group for GeneralGroup {
+    fn len(&self) -> usize {
+        SettingsField::ALL.len()
+    }
+
+    fn focusable(&self, _: usize) -> bool {
+        true
+    }
+
+    fn focused(&self) -> usize {
+        self.focus.index()
+    }
+
+    fn set_focus(&mut self, i: usize) {
+        self.focus = SettingsField::ALL[i];
+        self.caret.touch();
+    }
+
+    fn insert(&mut self, text: &str) -> Action {
         if self.insert_into(self.focus, text) { self.edited() } else { Action::None }
     }
 
-    pub fn backspace(&mut self) -> Action {
+    fn backspace(&mut self) -> Action {
         if self.values[self.focus.index()].pop().is_none() {
             return Action::None;
         }
         self.edited()
     }
 
-    pub fn clear(&mut self) -> Action {
+    fn clear(&mut self) -> Action {
         if self.value(self.focus).is_empty() {
             return Action::None;
         }
@@ -157,178 +187,113 @@ impl SettingsMenu {
         self.edited()
     }
 
-    pub fn focus_next(&mut self) -> Action {
-        let all = SettingsField::ALL;
-        self.focus(all[(self.focus.index() + 1) % all.len()])
+    fn arrow(&mut self, _: isize) -> Action {
+        Action::None
     }
 
-    pub fn focus_prev(&mut self) -> Action {
-        let all = SettingsField::ALL;
-        self.focus(all[(self.focus.index() + all.len() - 1) % all.len()])
-    }
-
-    /// Show a problem with a field (found by the plugin, e.g. an ffmpeg that
-    /// doesn't run) and put the cursor there.
-    pub fn reject(&mut self, f: SettingsField, message: String) {
-        self.error = Some((f, message));
-        self.focus = f;
-        self.caret.touch();
-    }
-
-    /// Save if the values look valid. Empty means the default.
-    pub fn submit(&mut self) -> Action {
-        let server = self.value(SettingsField::Server).trim().to_string();
-        if !server.is_empty()
-            && let Err(problem) = validate_server_url(&server)
-        {
-            self.reject(SettingsField::Server, problem);
-            return Action::Redraw;
+    /// "Use default" (or "Sign out"): clear the focused field. On an empty
+    /// AniList field, "Get code" (opens AniList's page).
+    fn use_default(&mut self) -> Action {
+        if self.focus == SettingsField::AniList && self.value(SettingsField::AniList).is_empty() {
+            return if self.context.anilist_ready { Action::OpenAniList } else { Action::None };
         }
-        // Windows' "Copy as path" adds quotes; they're not part of the path.
-        let ffmpeg = self.value(SettingsField::Ffmpeg).trim().trim_matches('"').trim().to_string();
-        let anilist = self.value(SettingsField::AniList).trim().to_string();
-        Action::SaveSettings { values: SettingsValues { server, ffmpeg, anilist } }
+        self.values[self.focus.index()].clear();
+        self.edited()
     }
 
-    pub fn click(&mut self, hit: Hit) -> Action {
-        match hit {
-            Hit::Primary => self.submit(),
-            Hit::Cancel => Action::CloseSettings,
-            // On an empty AniList field: "Get code" (opens AniList's page).
-            Hit::Left if self.focus == SettingsField::AniList && self.value(SettingsField::AniList).is_empty() => {
-                if self.context.anilist_ready { Action::OpenAniList } else { Action::None }
-            }
-            // "Use default" (or "Sign out"): clear the focused field.
-            Hit::Left => {
-                self.values[self.focus.index()].clear();
-                self.edited()
-            }
-            Hit::Field(i) => SettingsField::ALL.get(i).map_or(Action::None, |f| self.focus(*f)),
-            Hit::Header => Action::OpenAdvanced,
-            Hit::None => Action::None,
+    fn left_button(&self) -> (&'static str, bool) {
+        let empty = self.value(SettingsField::AniList).is_empty();
+        match (self.focus == SettingsField::AniList, empty) {
+            (true, true) => ("Get code", self.context.anilist_ready),
+            (true, false) => ("Sign out", true),
+            _ => ("Use default", true),
         }
     }
 
-    pub fn hover(&mut self, hit: Hit) -> Action {
-        let hit = if matches!(hit, Hit::Primary | Hit::Cancel | Hit::Left | Hit::Header) { hit } else { Hit::None };
-        if hit == self.hover {
-            return Action::None;
-        }
-        self.hover = hit;
+    fn click_field(&mut self, i: usize, _: (f64, f64), _: Rect) -> Action {
+        self.set_focus(i);
         Action::Redraw
     }
 
-    fn error_for(&self, f: SettingsField) -> Option<&str> {
-        self.error.as_ref().filter(|(ef, _)| *ef == f).map(|(_, m)| m.as_str())
+    fn caret(&self) -> &Caret {
+        &self.caret
     }
 
-    pub fn render(&self, l: &Layout) -> String {
-        let mut ass = Ass::new();
-        draw_panel(&mut ass, l, "Settings", "Changes apply the next time you join a room or stream a video.");
-        draw_button(&mut ass, l.header, "Advanced", ButtonKind::Outline, self.hover == Hit::Header);
+    fn draw(&self, ass: &mut Ass, i: usize, rect: Rect, active: bool) {
         let mono = || TextStyle { align: 4, size: 20.0, color: TEXT, font: Some(MONO_FONT), ..Default::default() };
-
-        let default_server = if self.context.server_required {
-            "e.g. wss://signal.example.com".to_string()
-        } else {
-            format!("{} (this computer)", crate::DEFAULT_SERVER)
-        };
-        let (helper, helper_color) = match &self.context.server_override {
-            Some(url) => (format!("Overridden by --script-opts: {url}"), WARNING),
-            // Saving with nothing typed leaves it unset.
-            None if self.context.server_required && self.value(SettingsField::Server).trim().is_empty() => {
-                (format!("Needed to join or create rooms: ask whoever runs yours · {PASTE_HINT}"), WARNING)
-            }
-            None => (format!("e.g. wss://signal.example.com · Tab for the next field · {PASTE_HINT}"), TEXT_FAINT),
-        };
-        let server = SettingsField::Server;
-        draw_field(
-            &mut ass,
-            l.field(server.index()),
-            &FieldView {
-                label: "SIGNALING SERVER",
-                value: self.value(server),
-                placeholder: &default_server,
-                helper: &helper,
+        let f = SettingsField::ALL[i];
+        let focused = active && self.focus == f;
+        let (error, caret_visible) = (self.error_for(f), focused && self.caret.visible());
+        fn view<'a>(
+            (label, value, placeholder): (&'a str, &'a str, &'a str),
+            helper: &'a str,
+            helper_color: Color,
+            error: Option<&'a str>,
+            (focused, caret_visible): (bool, bool),
+            style: TextStyle<'a>,
+        ) -> FieldView<'a> {
+            FieldView {
+                label,
+                value,
+                placeholder,
+                helper,
                 helper_color,
-                error: self.error_for(server),
-                focused: self.focus == server,
-                caret_visible: self.focus == server && self.caret.visible(),
-                style: mono(),
+                error,
+                focused,
+                caret_visible,
+                style,
                 max_visible_chars: Some(VISIBLE_CHARS),
-            },
-        );
-
-        let (helper, helper_color) = match (&self.context.ffmpeg_override, &self.context.ffmpeg_found) {
-            (Some(path), _) => (format!("Overridden by --script-opts: {path}"), WARNING),
-            (None, Ok(path)) => (format!("Using {path} · Enter to save"), TEXT_FAINT),
-            (None, Err(problem)) => (format!("{problem} Streaming needs ffmpeg."), WARNING),
-        };
-        let ffmpeg = SettingsField::Ffmpeg;
-        draw_field(
-            &mut ass,
-            l.field(ffmpeg.index()),
-            &FieldView {
-                label: "FFMPEG (FOR STREAMING YOUR VIDEOS)",
-                value: self.value(ffmpeg),
-                placeholder: "Find it automatically",
-                helper: &helper,
-                helper_color,
-                error: self.error_for(ffmpeg),
-                focused: self.focus == ffmpeg,
-                caret_visible: self.focus == ffmpeg && self.caret.visible(),
-                style: mono(),
-                max_visible_chars: Some(VISIBLE_CHARS),
-            },
-        );
-
-        let anilist = SettingsField::AniList;
-        let token = self.value(anilist);
-        // The code itself is a password of sorts: show only its end.
-        let shown = match token.chars().count() {
-            0 => String::new(),
-            n => format!("{} {}", "•".repeat(12), token.chars().skip(n.saturating_sub(6)).collect::<String>()),
-        };
-        let (helper, helper_color) = match (&self.context.anilist_user, token.is_empty()) {
-            (Some(user), false) if token == self.saved_anilist => {
-                (format!("Signed in as {user} · episodes you watch are added to your list"), TEXT_FAINT)
             }
-            _ if !self.context.anilist_ready => {
-                ("Not available in this build (it has no AniList client id).".to_string(), WARNING)
+        }
+        let field = |label: &'static str, value, placeholder, helper, color| {
+            view((label, value, placeholder), helper, color, error, (focused, caret_visible), mono())
+        };
+        match f {
+            SettingsField::Server => {
+                let placeholder = if self.context.server_required {
+                    "e.g. wss://signal.example.com".to_string()
+                } else {
+                    format!("{} (this computer)", crate::DEFAULT_SERVER)
+                };
+                let (helper, color) = match &self.context.server_override {
+                    Some(url) => (format!("Overridden by --script-opts: {url}"), WARNING),
+                    // Saving with nothing typed leaves it unset.
+                    None if self.context.server_required && self.value(f).trim().is_empty() => {
+                        (format!("Needed to join or create rooms: ask whoever runs yours · {PASTE_HINT}"), WARNING)
+                    }
+                    None => (format!("e.g. wss://signal.example.com · {PASTE_HINT}"), TEXT_FAINT),
+                };
+                draw_field(ass, rect, &field("SIGNALING SERVER", self.value(f), &placeholder, &helper, color));
             }
-            (_, false) => ("Save to sign in with this code".to_string(), TEXT_FAINT),
-            (_, true) => (format!("Get code, approve mpvlink on AniList, then paste the code · {PASTE_HINT}"), TEXT_FAINT),
-        };
-        draw_field(
-            &mut ass,
-            l.field(anilist.index()),
-            &FieldView {
-                label: "ANILIST (KEEPS YOUR LIST UP TO DATE)",
-                value: &shown,
-                placeholder: "Not signed in",
-                helper: &helper,
-                helper_color,
-                error: self.error_for(anilist),
-                focused: self.focus == anilist,
-                caret_visible: self.focus == anilist && self.caret.visible(),
-                style: mono(),
-                max_visible_chars: Some(VISIBLE_CHARS),
-            },
-        );
-
-        // Buttons: [Use default] ........ [Cancel] [Save]. On the AniList
-        // field the left one gets the code, or signs out.
-        let left = match (self.focus == anilist, token.is_empty()) {
-            (true, true) => "Get code",
-            (true, false) => "Sign out",
-            _ => "Use default",
-        };
-        let enabled = !(self.focus == anilist && token.is_empty() && !self.context.anilist_ready);
-        draw_button(&mut ass, l.left, left, ButtonKind::Secondary { enabled }, self.hover == Hit::Left);
-        draw_button(&mut ass, l.cancel, "Cancel", ButtonKind::Ghost, self.hover == Hit::Cancel);
-        draw_button(&mut ass, l.primary, "Save", ButtonKind::Primary { enabled: true }, self.hover == Hit::Primary);
-
-        ass.finish()
+            SettingsField::Ffmpeg => {
+                let (helper, color) = match (&self.context.ffmpeg_override, &self.context.ffmpeg_found) {
+                    (Some(path), _) => (format!("Overridden by --script-opts: {path}"), WARNING),
+                    (None, Ok(path)) => (format!("Using {path}"), TEXT_FAINT),
+                    (None, Err(problem)) => (format!("{problem} Streaming needs ffmpeg."), WARNING),
+                };
+                let view = field("FFMPEG (FOR STREAMING YOUR VIDEOS)", self.value(f), "Find it automatically", &helper, color);
+                draw_field(ass, rect, &view);
+            }
+            SettingsField::AniList => {
+                let token = self.value(f);
+                // The code itself is a password of sorts: show only its end.
+                let shown = match token.chars().count() {
+                    0 => String::new(),
+                    n => format!("{} {}", "•".repeat(12), token.chars().skip(n.saturating_sub(6)).collect::<String>()),
+                };
+                let (helper, color) = match (&self.context.anilist_user, token.is_empty()) {
+                    (Some(user), false) if token == self.saved_anilist => {
+                        (format!("Signed in as {user} · episodes you watch are added to your list"), TEXT_FAINT)
+                    }
+                    _ if !self.context.anilist_ready => {
+                        ("Not available in this build (it has no AniList client id).".to_string(), WARNING)
+                    }
+                    (_, false) => ("Save to sign in with this code".to_string(), TEXT_FAINT),
+                    (_, true) => (format!("Get code (below), approve mpvlink on AniList, then paste the code · {PASTE_HINT}"), TEXT_FAINT),
+                };
+                draw_field(ass, rect, &field("ANILIST (KEEPS YOUR LIST UP TO DATE)", &shown, "Not signed in", &helper, color));
+            }
+        }
     }
 }
 
@@ -336,88 +301,86 @@ impl SettingsMenu {
 mod tests {
     use super::*;
 
-    fn layout() -> Layout {
-        Layout::new(1280.0, 720.0, SettingsMenu::FIELDS)
-    }
+    /// Where a row's box is drawn (the page decides; any place will do).
+    const BOX: Rect = Rect::new(40.0, 100.0, 496.0, 50.0);
 
-    fn menu(server: &str, ffmpeg: &str) -> SettingsMenu {
+    fn group(server: &str, ffmpeg: &str) -> GeneralGroup {
         let context = SettingsContext { ffmpeg_found: Ok("/usr/bin/ffmpeg".into()), ..Default::default() };
-        SettingsMenu::new(&SettingsValues { server: server.into(), ffmpeg: ffmpeg.into(), ..Default::default() }, context)
+        GeneralGroup::new(&SettingsValues { server: server.into(), ffmpeg: ffmpeg.into(), ..Default::default() }, context)
     }
 
-    fn saved(server: &str, ffmpeg: &str) -> Action {
-        Action::SaveSettings { values: SettingsValues { server: server.into(), ffmpeg: ffmpeg.into(), ..Default::default() } }
+    fn saved(server: &str, ffmpeg: &str) -> Result<SettingsValues, ()> {
+        Ok(SettingsValues { server: server.into(), ffmpeg: ffmpeg.into(), ..Default::default() })
+    }
+
+    fn drawn(g: &GeneralGroup, f: SettingsField) -> String {
+        let mut ass = Ass::new();
+        g.draw(&mut ass, f.index(), BOX, true);
+        ass.finish()
     }
 
     #[test]
     fn anilist_code_get_paste_and_sign_out() {
-        let l = layout();
-        let mut m = menu("", "");
-        m.focus_next();
-        m.focus_next();
-        assert_eq!(m.focus, SettingsField::AniList);
-        assert_eq!(m.click(l.hit(l.left.center())), Action::OpenAniList, "Get code");
-        m.insert("abc.def-ghi_123456");
-        let ass = m.render(&l);
+        let mut g = group("", "");
+        g.set_focus(SettingsField::AniList.index());
+        assert_eq!(g.left_button(), ("Get code", true));
+        assert_eq!(g.use_default(), Action::OpenAniList);
+        g.insert("abc.def-ghi_123456");
+        let ass = drawn(&g, SettingsField::AniList);
         assert!(!ass.contains("abc.def"), "the code is masked");
         assert!(ass.contains("123456"));
-        let Action::SaveSettings { values } = m.submit() else { panic!() };
-        assert_eq!(values.anilist, "abc.def-ghi_123456");
-        assert_eq!(m.click(l.hit(l.left.center())), Action::Redraw, "Sign out clears it");
-        assert!(m.value(SettingsField::AniList).is_empty());
+        assert_eq!(g.submit().unwrap().anilist, "abc.def-ghi_123456");
+        assert_eq!(g.left_button().0, "Sign out");
+        assert_eq!(g.use_default(), Action::Redraw, "Sign out clears it");
+        assert!(g.value(SettingsField::AniList).is_empty());
     }
 
     #[test]
     fn saves_valid_urls_and_rejects_bad_ones() {
-        let mut m = menu("", "");
-        m.insert("signal.example.com");
-        assert_eq!(m.submit(), Action::Redraw);
-        assert!(m.error_for(SettingsField::Server).is_some());
-        m.clear();
-        assert!(m.error.is_none(), "editing clears the error");
-        m.insert(" wss://signal.example.com \n");
-        assert_eq!(m.value(SettingsField::Server), "wss://signal.example.com", "spaces are dropped");
-        assert_eq!(m.submit(), saved("wss://signal.example.com", ""));
+        let mut g = group("", "");
+        g.insert("signal.example.com");
+        assert_eq!(g.submit(), Err(()));
+        assert!(g.error_for(SettingsField::Server).is_some());
+        g.clear();
+        assert!(g.error.is_none(), "editing clears the error");
+        g.insert(" wss://signal.example.com \n");
+        assert_eq!(g.value(SettingsField::Server), "wss://signal.example.com", "spaces are dropped");
+        assert_eq!(g.submit(), saved("wss://signal.example.com", ""));
     }
 
     #[test]
     fn ffmpeg_paths_keep_spaces_and_lose_quotes() {
-        let mut m = menu("", "");
-        assert_eq!(m.focus_next(), Action::Redraw);
-        m.insert(r#""C:\Program Files\ffmpeg\bin\ffmpeg.exe""#);
-        assert_eq!(m.submit(), saved("", r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"));
+        let mut g = group("", "");
+        g.set_focus(SettingsField::Ffmpeg.index());
+        g.insert(r#""C:\Program Files\ffmpeg\bin\ffmpeg.exe""#);
+        assert_eq!(g.submit(), saved("", r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"));
     }
 
     #[test]
-    fn tab_and_clicks_move_focus_and_use_default_clears_the_focused_field() {
-        let mut m = menu("wss://old.example", "/opt/ffmpeg");
-        let l = layout();
-        assert_eq!(m.click(l.hit(l.field(1).center())), Action::Redraw);
-        assert_eq!(m.focus, SettingsField::Ffmpeg);
-        assert_eq!(m.click(l.hit(l.left.center())), Action::Redraw);
-        assert_eq!(m.submit(), saved("wss://old.example", ""), "only the ffmpeg field was cleared");
-        m.focus_prev();
-        assert_eq!(m.focus, SettingsField::Server);
-        assert_eq!(m.click(l.hit(l.cancel.center())), Action::CloseSettings);
-        assert_eq!(m.click(l.hit(l.header.center())), Action::OpenAdvanced);
+    fn clicks_move_focus_and_use_default_clears_the_focused_field() {
+        let mut g = group("wss://old.example", "/opt/ffmpeg");
+        assert_eq!(g.click_field(1, BOX.center(), BOX), Action::Redraw);
+        assert_eq!(g.focus, SettingsField::Ffmpeg);
+        assert_eq!(g.use_default(), Action::Redraw);
+        assert_eq!(g.submit(), saved("wss://old.example", ""), "only the ffmpeg field was cleared");
     }
 
     #[test]
     fn plugin_can_reject_a_value() {
-        let mut m = menu("", "/nope");
-        m.reject(SettingsField::Ffmpeg, "Couldn't run it.".into());
-        assert_eq!(m.focus, SettingsField::Ffmpeg);
-        assert!(m.render(&layout()).contains("Couldn't run it."));
+        let mut g = group("", "/nope");
+        g.reject(SettingsField::Ffmpeg, "Couldn't run it.".into());
+        assert_eq!(g.focus, SettingsField::Ffmpeg);
+        assert!(drawn(&g, SettingsField::Ffmpeg).contains("Couldn't run it."));
     }
 
     #[test]
     fn long_values_are_capped_and_rendered_from_the_end() {
-        let mut m = menu("", "");
-        m.insert(&format!("wss://{}.example.com", "a".repeat(400)));
-        assert_eq!(m.value(SettingsField::Server).chars().count(), MAX_VALUE_CHARS);
-        m.backspace();
-        m.insert("Z");
-        let ass = m.render(&layout());
+        let mut g = group("", "");
+        g.insert(&format!("wss://{}.example.com", "a".repeat(400)));
+        assert_eq!(g.value(SettingsField::Server).chars().count(), MAX_VALUE_CHARS);
+        g.backspace();
+        g.insert("Z");
+        let ass = drawn(&g, SettingsField::Server);
         assert!(ass.contains("…"), "elided");
         assert!(ass.contains("aZ"), "the end (where you type) stays visible");
     }
@@ -426,24 +389,21 @@ mod tests {
     fn shows_overrides_and_what_was_found() {
         let context = SettingsContext {
             server_override: Some("wss://cli.example".into()),
-            ffmpeg_override: None,
             ffmpeg_found: Err("No ffmpeg found.".into()),
-            server_required: false,
-            anilist_user: None,
-            anilist_ready: true,
+            ..Default::default()
         };
-        let ass = SettingsMenu::new(&SettingsValues::default(), context).render(&layout());
-        assert!(ass.contains("Overridden by --script-opts: wss://cli.example"));
-        assert!(ass.contains("No ffmpeg found. Streaming needs ffmpeg."));
-        assert!(menu("", "").render(&layout()).contains("Using /usr/bin/ffmpeg"));
+        let g = GeneralGroup::new(&SettingsValues::default(), context);
+        assert!(drawn(&g, SettingsField::Server).contains("Overridden by --script-opts: wss://cli.example"));
+        assert!(drawn(&g, SettingsField::Ffmpeg).contains("No ffmpeg found. Streaming needs ffmpeg."));
+        assert!(drawn(&group("", ""), SettingsField::Ffmpeg).contains("Using /usr/bin/ffmpeg"));
     }
 
     #[test]
     fn says_when_a_server_is_needed() {
         let context = SettingsContext { server_required: true, ..Default::default() };
-        let mut m = SettingsMenu::new(&SettingsValues::default(), context);
-        assert!(m.render(&layout()).contains("Needed to join or create rooms"));
-        m.insert("wss://signal.example.com");
-        assert!(!m.render(&layout()).contains("Needed to join"), "not once one is typed");
+        let mut g = GeneralGroup::new(&SettingsValues::default(), context);
+        assert!(drawn(&g, SettingsField::Server).contains("Needed to join or create rooms"));
+        g.insert("wss://signal.example.com");
+        assert!(!drawn(&g, SettingsField::Server).contains("Needed to join"), "not once one is typed");
     }
 }

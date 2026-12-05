@@ -120,8 +120,8 @@ mpv --idle=yes --force-window=yes --script=target/release/mpvlink.so \
 
 ## 6. Point mpv at it permanently
 
-On each person's machine, open the mpvlink menu (`Ctrl+j`), click
-**Settings** (or press `Ctrl+,`), enter `wss://signal.example.com` and save.
+On each person's machine, open the mpvlink menu (`Ctrl+j`), click the
+gear (or press `Ctrl+,`), enter `wss://signal.example.com` and save.
 It's remembered across launches. (Windows users: see [windows.md](windows.md)
 for installing the plugin.)
 

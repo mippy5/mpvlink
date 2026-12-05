@@ -1,6 +1,6 @@
-//! The plugin's menu: a panel drawn on the OSD with three pages, "Join a
-//! room", "Settings" and "Advanced settings". Shared layout and drawing
-//! widgets live here.
+//! The plugin's menu: a panel drawn on the OSD with the "Join a room" page,
+//! the settings page (opened with the gear) and the AniList match picker.
+//! Shared layout and drawing widgets live here.
 //!
 //! This module is pure logic (no mpv calls) so it stays easy to test; the
 //! plugin feeds it input and draws whatever `render` returns.
@@ -8,14 +8,16 @@
 mod advanced;
 mod encoding;
 mod join;
+mod page;
 mod picker;
 mod settings;
 
-pub use advanced::{AdvancedContext, AdvancedMenu, AdvancedValues};
-pub use encoding::{EncodingContext, EncodingMenu};
-pub use picker::PickerMenu;
+pub use advanced::{AdvancedContext, AdvancedValues};
+pub use encoding::EncodingContext;
 pub use join::JoinMenu;
-pub use settings::{SettingsContext, SettingsField, SettingsMenu, SettingsValues};
+pub use page::{SettingsContexts, SettingsPage, SettingsSaved};
+pub use picker::PickerMenu;
+pub use settings::{SettingsContext, SettingsField, SettingsValues};
 
 use crate::ass::{Ass, Color, Rect, TextStyle, escape, span};
 use std::time::Instant;
@@ -67,22 +69,10 @@ pub enum Action {
     OpenSettings,
     /// Leave the settings page without saving.
     CloseSettings,
-    /// Save settings and go back. Empty values mean "use the default".
-    SaveSettings { values: SettingsValues },
+    /// Save every setting and go back. Empty values mean "use the default".
+    SaveSettings(Box<SettingsSaved>),
     /// Open AniList's page for getting a sign-in code (in the browser).
     OpenAniList,
-    /// Switch from settings to the advanced page.
-    OpenAdvanced,
-    /// Back to the settings page without saving.
-    CloseAdvanced,
-    /// Save the advanced settings and go back to the settings page.
-    SaveAdvanced { values: AdvancedValues },
-    /// Switch from the advanced page to the encoding page.
-    OpenEncoding,
-    /// Back to the advanced page without saving.
-    CloseEncoding,
-    /// Save the encoding settings and go back to the advanced page.
-    SaveEncoding { values: crate::encoding::EncodingValues },
     /// Match picker: search AniList for `query`.
     SearchShows { query: String },
     /// Match picker: what's playing is this show (None: don't track it).
@@ -101,7 +91,7 @@ pub enum Hit {
     Cancel,
     /// The bottom-left button (Create room / Use default).
     Left,
-    /// The small button at the top right (Settings / Advanced).
+    /// The small button at the top right (the gear, for settings).
     Header,
     Field(usize),
 }
@@ -154,6 +144,10 @@ pub struct Layout {
     cancel: Rect,
     left: Rect,
     header: Rect,
+    /// Where a scrolling page's rows show (empty on other pages).
+    viewport: Rect,
+    /// Height of the heading (title and subtitle), from the panel's top.
+    heading_h: f64,
 }
 
 impl Layout {
@@ -177,13 +171,27 @@ impl Layout {
 
     /// The same, with the panel where it was dragged to.
     pub fn placed(osd_w: f64, osd_h: f64, fields: usize, place: Placement) -> Self {
-        let (osd_w, osd_h) = if osd_w > 0.0 && osd_h > 0.0 { (osd_w, osd_h) } else { (1280.0, 720.0) };
         let panel_h = Self::FIRST_FIELD_Y
             + Self::FIELD_PITCH * fields.saturating_sub(1) as f64
             + Self::FIELD_H
             + Self::FIELD_TO_BUTTONS
             + Self::BUTTON_H
             + Self::PAD;
+        Self::with_panel(osd_w, osd_h, fields, panel_h, place, false)
+    }
+
+    /// For a page whose rows scroll (settings): a panel as tall as fits
+    /// (up to `SCROLL_PANEL_H`), its rows shown in [`viewport`](Self::viewport).
+    pub fn scrolling(osd_w: f64, osd_h: f64, place: Placement) -> Self {
+        Self::with_panel(osd_w, osd_h, 0, Self::SCROLL_PANEL_H, place, true)
+    }
+
+    const SCROLL_PANEL_H: f64 = 660.0;
+    /// From the panel's top to a scrolling page's rows.
+    const SCROLL_TOP: f64 = 112.0;
+
+    fn with_panel(osd_w: f64, osd_h: f64, fields: usize, panel_h: f64, place: Placement, scrolling: bool) -> Self {
+        let (osd_w, osd_h) = if osd_w > 0.0 && osd_h > 0.0 { (osd_w, osd_h) } else { (1280.0, 720.0) };
         // 720 virtual pixels tall, but grow the virtual canvas (shrinking
         // everything a little) so the panel, plus a margin, always fits: on
         // narrow windows, and for pages with many fields.
@@ -209,9 +217,34 @@ impl Layout {
         let cancel = Rect::new(primary.x - 8.0 - 96.0, btn_y, 96.0, Self::BUTTON_H);
         // Left-aligned, apart from Cancel/primary, since it's a different path.
         let left = Rect::new(inner_x, btn_y, 140.0, Self::BUTTON_H);
-        let header = Rect::new(panel.x + panel.w - Self::PAD - 100.0, panel.y + Self::PAD - 4.0, 100.0, 36.0);
+        // A square for the gear, level with the title.
+        let header = Rect::new(panel.x + panel.w - Self::PAD - 40.0, panel.y + Self::PAD - 6.0, 40.0, 40.0);
+        let (viewport, heading_h) = if scrolling {
+            let top = panel.y + Self::SCROLL_TOP;
+            (Rect::new(panel.x, top, panel.w, btn_y - 16.0 - top), Self::SCROLL_TOP - 8.0)
+        } else {
+            (Rect::default(), Self::FIRST_FIELD_Y - 34.0)
+        };
 
-        Self { res_x: res_x as u32, res_y: res_y as u32, osd_w, osd_h, panel, fields, primary, cancel, left, header }
+        Self {
+            res_x: res_x as u32,
+            res_y: res_y as u32,
+            osd_w,
+            osd_h,
+            panel,
+            fields,
+            primary,
+            cancel,
+            left,
+            header,
+            viewport,
+            heading_h,
+        }
+    }
+
+    /// Where a scrolling page's rows show.
+    pub fn viewport(&self) -> Rect {
+        self.viewport
     }
 
     fn field(&self, i: usize) -> Rect {
@@ -226,7 +259,7 @@ impl Layout {
     /// Whether the menu can be dragged from here: the panel's heading
     /// (title and subtitle), apart from the button up there.
     pub fn drag_handle(&self, pos: (f64, f64)) -> bool {
-        let heading = Rect::new(self.panel.x, self.panel.y, self.panel.w, Self::FIRST_FIELD_Y - 34.0);
+        let heading = Rect::new(self.panel.x, self.panel.y, self.panel.w, self.heading_h);
         heading.contains(pos) && !self.header.contains(pos)
     }
 
@@ -367,9 +400,6 @@ enum ButtonKind {
     Primary { enabled: bool },
     /// Filled gray; dimmed when disabled.
     Secondary { enabled: bool },
-    /// Outlined, so it reads as a button where a filled one would be too
-    /// loud (the small Settings / Advanced buttons at the top).
-    Outline,
     /// Text only; background on hover.
     Ghost,
 }
@@ -380,51 +410,136 @@ fn draw_button(ass: &mut Ass, rect: Rect, label: &str, kind: ButtonKind, hovered
         ButtonKind::Primary { enabled: true } => (Some(if hovered { ACCENT_HOVER } else { ACCENT }), TEXT),
         ButtonKind::Secondary { enabled: false } => (Some(SECONDARY.with_opacity(110)), TEXT.with_opacity(140)),
         ButtonKind::Secondary { enabled: true } => (Some(if hovered { SECONDARY_HOVER } else { SECONDARY }), TEXT),
-        ButtonKind::Outline => (Some(if hovered { GHOST_HOVER } else { PANEL }), TEXT),
         ButtonKind::Ghost => (hovered.then_some(GHOST_HOVER), TEXT),
     };
-    let outline = (kind == ButtonKind::Outline).then_some((1.5, SECONDARY_HOVER));
     if let Some(fill) = fill {
-        ass.rect(rect, 8.0, fill, outline, 0.0);
+        ass.rect(rect, 8.0, fill, None, 0.0);
     }
     let (x, y) = rect.center();
     ass.text(x, y, &TextStyle { align: 5, size: 18.0, bold: true, color: text, ..Default::default() }, label);
 }
 
+/// `n` side-by-side segments inside a choice's box.
+fn segments(r: Rect, n: usize) -> Vec<Rect> {
+    const INSET: f64 = 5.0;
+    const GAP: f64 = 4.0;
+    let w = (r.w - 2.0 * INSET - (n.max(1) - 1) as f64 * GAP) / n.max(1) as f64;
+    (0..n).map(|i| Rect::new(r.x + INSET + i as f64 * (w + GAP), r.y + INSET, w, r.h - 2.0 * INSET)).collect()
+}
+
+/// A row of options in a field-sized box (the chosen one filled), with its
+/// label above and a helper line below; dimmed when it doesn't apply.
+#[allow(clippy::too_many_arguments)]
+fn draw_row(
+    ass: &mut Ass,
+    rect: Rect,
+    label: &str,
+    options: &[&str],
+    chosen: Option<usize>,
+    focused: bool,
+    enabled: bool,
+    (helper, helper_color): (String, Color),
+) {
+    let dim = |c: Color| if enabled { c } else { c.with_opacity(90) };
+    let label_style = TextStyle { size: 14.0, bold: true, color: dim(TEXT_MUTED), spacing: 1.0, ..Default::default() };
+    ass.text(rect.x, rect.y - 24.0, &label_style, label);
+    let ring = if focused && enabled { (2.0, ACCENT) } else { (1.0, FIELD_EDGE) };
+    ass.rect(rect, 8.0, FIELD, Some(ring), 0.0);
+    for (i, (seg, option)) in segments(rect, options.len()).into_iter().zip(options).enumerate() {
+        let on = chosen == Some(i);
+        if on {
+            ass.rect(seg, 6.0, dim(ACCENT), None, 0.0);
+        }
+        let color = dim(if on { TEXT } else { TEXT_MUTED });
+        // Small enough to fit (many encoders make narrow segments).
+        let size = (seg.w / (option.chars().count().max(1) as f64 * 0.56)).clamp(11.0, 18.0);
+        let (x, y) = seg.center();
+        ass.text(x, y, &TextStyle { align: 5, size, bold: on, color, ..Default::default() }, &escape(option));
+    }
+    let small = TextStyle { size: 15.0, color: helper_color, ..Default::default() };
+    ass.text(rect.x, rect.y + rect.h + 10.0, &small, &escape(&helper));
+}
+
+/// The settings button: a gear in a square, filled when `highlight` (when
+/// settings are needed first).
+fn draw_gear(ass: &mut Ass, rect: Rect, highlight: bool, hovered: bool) {
+    let background = match (highlight, hovered) {
+        (true, false) => ACCENT,
+        (true, true) => ACCENT_HOVER,
+        (false, true) => GHOST_HOVER,
+        (false, false) => PANEL,
+    };
+    if highlight || hovered {
+        ass.rect(rect, 8.0, background, None, 0.0);
+    }
+    let (cx, cy) = rect.center();
+    let point = |r: f64, a: f64| format!("{:.2} {:.2}", cx + r * a.cos(), cy + r * a.sin());
+    // Eight teeth: up the side of each, across its top, down; the base
+    // circle between them is close enough to straight at this size.
+    const TEETH: usize = 8;
+    let (outer, base) = (rect.w * 0.36, rect.w * 0.27);
+    let mut points = Vec::new();
+    for k in 0..TEETH {
+        let mid = k as f64 * std::f64::consts::TAU / TEETH as f64;
+        points.push(point(base, mid - 0.30));
+        points.push(point(outer, mid - 0.17));
+        points.push(point(outer, mid + 0.17));
+        points.push(point(base, mid + 0.30));
+    }
+    let path = |points: &[String]| format!("m {} l {}", points[0], points[1..].join(" "));
+    let color = if highlight || hovered { TEXT } else { TEXT_MUTED };
+    ass.shape(&path(&points), color);
+    // The hole, in the colour behind.
+    let hole: Vec<String> = (0..16).map(|k| point(rect.w * 0.12, k as f64 * std::f64::consts::TAU / 16.0)).collect();
+    ass.shape(&path(&hole), background);
+}
+
+/// One part of the settings page: rows whose values it keeps, which the
+/// page lays out (with others) under headings, and scrolls.
+trait Group {
+    /// How many rows.
+    fn len(&self) -> usize;
+    /// Whether row `i` can take focus now (some don't apply, e.g. encoder
+    /// settings when the file's video is sent as it is).
+    fn focusable(&self, i: usize) -> bool;
+    fn focused(&self) -> usize;
+    fn set_focus(&mut self, i: usize);
+    /// Keys, for the focused row.
+    fn insert(&mut self, text: &str) -> Action;
+    fn backspace(&mut self) -> Action;
+    fn clear(&mut self) -> Action;
+    fn arrow(&mut self, by: isize) -> Action;
+    /// The bottom-left button, for the focused row.
+    fn use_default(&mut self) -> Action;
+    /// What that button says, and whether it does anything.
+    fn left_button(&self) -> (&'static str, bool) {
+        ("Use default", true)
+    }
+    /// A click in row `i`'s box (at `rect`): focus it, or pick an option.
+    fn click_field(&mut self, i: usize, pos: (f64, f64), rect: Rect) -> Action;
+    /// Draw row `i` with its box at `rect` (label above, helper below);
+    /// `active`: the page's focus is in this group.
+    fn draw(&self, ass: &mut Ass, i: usize, rect: Rect, active: bool);
+    fn caret(&self) -> &Caret;
+}
+
 // ---- The menu ---------------------------------------------------------------
 
-/// The open menu: the join page, with the settings page on top when open,
-/// and the advanced page on top of that. Leaving a page returns to the one
-/// below with its fields as they were.
+/// The open menu: the join page, with the settings page on top when open.
+/// Leaving settings returns to the join page with its fields as they were.
 pub struct Menu {
     join: JoinMenu,
-    settings: Option<SettingsMenu>,
-    advanced: Option<AdvancedMenu>,
-    /// Opened from the advanced page.
-    encoding: Option<EncodingMenu>,
+    settings: Option<SettingsPage>,
     /// The AniList match picker: opened on its own (from playback), on top
     /// of everything while it's open.
     picker: Option<PickerMenu>,
-}
-
-/// Forward a call to whichever page is showing.
-macro_rules! page {
-    ($self:ident.$method:ident($($arg:expr),*)) => {
-        match (&mut $self.picker, &mut $self.encoding, &mut $self.advanced, &mut $self.settings) {
-            (Some(picker), _, _, _) => picker.$method($($arg),*),
-            (None, Some(encoding), _, _) => encoding.$method($($arg),*),
-            (None, None, Some(advanced), _) => advanced.$method($($arg),*),
-            (None, None, None, Some(settings)) => settings.$method($($arg),*),
-            (None, None, None, None) => $self.join.$method($($arg),*),
-        }
-    };
 }
 
 impl Menu {
     /// `needs_server`: no signaling server is set yet, so joining waits
     /// until one is (the join page sends people to Settings).
     pub fn new(name: &str, needs_server: bool) -> Self {
-        Self { join: JoinMenu::new(name, needs_server), settings: None, advanced: None, encoding: None, picker: None }
+        Self { join: JoinMenu::new(name, needs_server), settings: None, picker: None }
     }
 
     /// Show the AniList match picker; the search it opens with.
@@ -452,8 +567,8 @@ impl Menu {
     }
 
     /// Show the settings page with the saved `values` ("" = default).
-    pub fn open_settings(&mut self, values: &SettingsValues, context: SettingsContext) {
-        self.settings = Some(SettingsMenu::new(values, context));
+    pub fn open_settings(&mut self, values: &SettingsSaved, contexts: SettingsContexts) {
+        self.settings = Some(SettingsPage::new(values, contexts));
     }
 
     /// The plugin found a problem with a setting: show it, stay on the page.
@@ -465,152 +580,127 @@ impl Menu {
 
     pub fn close_settings(&mut self) {
         self.settings = None;
-        self.advanced = None;
-        self.encoding = None;
-    }
-
-    /// Show the advanced page with the saved `values` ("" = default).
-    pub fn open_advanced(&mut self, values: &AdvancedValues, context: AdvancedContext) {
-        if self.settings.is_some() {
-            self.advanced = Some(AdvancedMenu::new(values, context));
-        }
-    }
-
-    /// Back to the settings page.
-    pub fn close_advanced(&mut self) {
-        self.advanced = None;
-        self.encoding = None;
-    }
-
-    /// Show the encoding page with the saved `values` ("" = default).
-    pub fn open_encoding(&mut self, values: &crate::encoding::EncodingValues, context: EncodingContext) {
-        if self.advanced.is_some() {
-            self.encoding = Some(EncodingMenu::new(values, context));
-        }
-    }
-
-    /// Back to the advanced page.
-    pub fn close_encoding(&mut self) {
-        self.encoding = None;
     }
 
     pub fn in_settings(&self) -> bool {
         self.settings.is_some()
     }
 
-    /// Text fields on the current page, for the layout.
-    pub fn field_count(&self) -> usize {
-        if self.picker.is_some() {
-            return PickerMenu::FIELDS;
+    /// Where everything goes, for an OSD of `osd_w` x `osd_h` real pixels.
+    pub fn layout(&self, osd_w: f64, osd_h: f64, place: Placement) -> Layout {
+        if self.picker.is_none() && self.settings.is_some() {
+            return Layout::scrolling(osd_w, osd_h, place);
         }
-        if self.encoding.is_some() {
-            return EncodingMenu::FIELDS;
-        }
-        match (&self.advanced, &self.settings) {
-            (Some(_), _) => AdvancedMenu::FIELDS,
-            (None, Some(_)) => SettingsMenu::FIELDS,
-            (None, None) => JoinMenu::FIELDS,
-        }
+        let fields = if self.picker.is_some() { PickerMenu::FIELDS } else { JoinMenu::FIELDS };
+        Layout::placed(osd_w, osd_h, fields, place)
     }
 
     pub fn insert(&mut self, text: &str) -> Action {
-        page!(self.insert(text))
+        match (&mut self.picker, &mut self.settings) {
+            (Some(p), _) => p.insert(text),
+            (None, Some(s)) => s.insert(text),
+            (None, None) => self.join.insert(text),
+        }
     }
 
     pub fn backspace(&mut self) -> Action {
-        page!(self.backspace())
+        match (&mut self.picker, &mut self.settings) {
+            (Some(p), _) => p.backspace(),
+            (None, Some(s)) => s.backspace(),
+            (None, None) => self.join.backspace(),
+        }
     }
 
     pub fn clear(&mut self) -> Action {
-        page!(self.clear())
+        match (&mut self.picker, &mut self.settings) {
+            (Some(p), _) => p.clear(),
+            (None, Some(s)) => s.clear(),
+            (None, None) => self.join.clear(),
+        }
     }
 
     pub fn focus_next(&mut self) -> Action {
-        page!(self.focus_next())
+        match (&mut self.picker, &mut self.settings) {
+            (Some(p), _) => p.focus_next(),
+            (None, Some(s)) => s.focus_step(1),
+            (None, None) => self.join.focus_next(),
+        }
     }
 
     pub fn focus_prev(&mut self) -> Action {
-        page!(self.focus_prev())
+        match (&mut self.picker, &mut self.settings) {
+            (Some(p), _) => p.focus_prev(),
+            (None, Some(s)) => s.focus_step(-1),
+            (None, None) => self.join.focus_prev(),
+        }
     }
 
     /// Enter.
     pub fn submit(&mut self) -> Action {
-        page!(self.submit())
+        match (&mut self.picker, &mut self.settings) {
+            (Some(p), _) => p.submit(),
+            (None, Some(s)) => s.submit(),
+            (None, None) => self.join.submit(),
+        }
     }
 
-    /// Left (-1) or Right (+1) arrow: only the advanced page's bitrate
-    /// choice uses them.
+    /// Left (-1) or Right (+1) arrow: change a settings choice.
     pub fn arrow(&mut self, by: isize) -> Action {
-        if self.picker.is_some() {
-            return Action::None;
+        match (&self.picker, &mut self.settings) {
+            (None, Some(s)) => s.arrow(by),
+            _ => Action::None,
         }
-        if let Some(e) = self.encoding.as_mut() {
-            return e.arrow(by);
-        }
-        self.advanced.as_mut().map_or(Action::None, |a| a.arrow(by))
     }
 
-    /// Up (-1) or Down (+1) arrow: the picker's results.
+    /// Up (-1) or Down (+1) arrow: the picker's results, or the setting
+    /// above or below.
     pub fn vertical(&mut self, by: isize) -> Action {
-        self.picker.as_mut().map_or(Action::None, |p| p.move_selection(by))
+        match (&mut self.picker, &mut self.settings) {
+            (Some(p), _) => p.move_selection(by),
+            (None, Some(s)) => s.focus_step(by),
+            (None, None) => Action::None,
+        }
     }
 
-    /// Esc: back out of the advanced page or settings, or close the menu
-    /// (the picker was opened on its own, so it closes the menu).
+    /// The mouse wheel: scroll the settings, `by` notches (down is +).
+    pub fn scroll(&mut self, by: f64) -> Action {
+        match (&self.picker, &mut self.settings) {
+            (None, Some(s)) => s.scroll(by),
+            _ => Action::None,
+        }
+    }
+
+    /// Esc: back out of settings, or close the menu (the picker was opened
+    /// on its own, so it closes the menu).
     pub fn escape(&mut self) -> Action {
-        if self.picker.is_some() {
-            return Action::Close;
-        }
-        if self.encoding.is_some() {
-            return Action::CloseEncoding;
-        }
-        match (&self.advanced, &self.settings) {
-            (Some(_), _) => Action::CloseAdvanced,
+        match (&self.picker, &self.settings) {
             (None, Some(_)) => Action::CloseSettings,
-            (None, None) => Action::Close,
+            _ => Action::Close,
         }
     }
 
     pub fn click(&mut self, pos: (f64, f64), layout: &Layout) -> Action {
         let hit = layout.hit(pos);
-        if let Some(picker) = self.picker.as_mut() {
-            return picker.click(hit, pos, layout);
-        }
-        if let Some(encoding) = self.encoding.as_mut() {
-            return encoding.click(hit, pos, layout);
-        }
-        match (&mut self.advanced, &mut self.settings) {
-            (Some(advanced), _) => advanced.click(hit, pos, layout),
-            (None, Some(settings)) => settings.click(hit),
+        match (&mut self.picker, &mut self.settings) {
+            (Some(p), _) => p.click(hit, pos, layout),
+            (None, Some(s)) => s.click(pos, layout),
             (None, None) => self.join.click(hit),
         }
     }
 
     pub fn mouse_move(&mut self, pos: Option<(f64, f64)>, layout: &Layout) -> Action {
         let hit = pos.map_or(Hit::None, |p| layout.hit(p));
-        if let Some(picker) = self.picker.as_mut() {
-            return picker.hover(hit, pos, layout);
-        }
-        if let Some(encoding) = self.encoding.as_mut() {
-            return encoding.hover(hit);
-        }
-        match (&mut self.advanced, &mut self.settings) {
-            (Some(advanced), _) => advanced.hover(hit),
-            (None, Some(settings)) => settings.hover(hit),
+        match (&mut self.picker, &mut self.settings) {
+            (Some(p), _) => p.hover(hit, pos, layout),
+            (None, Some(s)) => s.hover(hit),
             (None, None) => self.join.hover(hit),
         }
     }
 
     fn caret(&self) -> &Caret {
-        if let Some(p) = &self.picker {
-            return &p.caret;
-        }
-        if let Some(e) = &self.encoding {
-            return &e.caret;
-        }
-        match (&self.advanced, &self.settings) {
-            (Some(a), _) => &a.caret,
-            (None, Some(s)) => &s.caret,
+        match (&self.picker, &self.settings) {
+            (Some(p), _) => &p.caret,
+            (None, Some(s)) => s.caret(),
             (None, None) => &self.join.caret,
         }
     }
@@ -624,14 +714,8 @@ impl Menu {
     }
 
     pub fn render(&self, layout: &Layout) -> String {
-        if let Some(p) = &self.picker {
-            return p.render(layout);
-        }
-        if let Some(e) = &self.encoding {
-            return e.render(layout);
-        }
-        match (&self.advanced, &self.settings) {
-            (Some(a), _) => a.render(layout),
+        match (&self.picker, &self.settings) {
+            (Some(p), _) => p.render(layout),
             (None, Some(s)) => s.render(layout),
             (None, None) => self.join.render(layout),
         }
@@ -695,19 +779,13 @@ mod tests {
     fn settings_page_round_trip_keeps_join_fields() {
         let mut m = Menu::new("Ana", false);
         m.insert("room1");
-        assert_eq!(m.field_count(), 2);
-        let values = SettingsValues { server: "wss://old.example".into(), ..Default::default() };
-        m.open_settings(&values, SettingsContext { ffmpeg_found: Err(String::new()), ..Default::default() });
-        assert_eq!(m.field_count(), 3);
-        m.insert("/x"); // goes to the settings field, not the room code
-        m.open_advanced(&AdvancedValues::default(), AdvancedContext::default());
-        assert_eq!(m.field_count(), 6);
-        m.open_encoding(&Default::default(), EncodingContext::default());
-        assert_eq!(m.field_count(), 6);
-        assert_eq!(m.escape(), Action::CloseEncoding);
-        m.close_encoding();
-        assert_eq!(m.escape(), Action::CloseAdvanced);
-        m.close_advanced();
+        let values = SettingsSaved {
+            general: SettingsValues { server: "wss://old.example".into(), ..Default::default() },
+            ..Default::default()
+        };
+        m.open_settings(&values, SettingsContexts::default());
+        assert!(m.in_settings());
+        m.insert("/x"); // goes to the server field, not the room code
         assert_eq!(m.escape(), Action::CloseSettings);
         m.close_settings();
         assert_eq!(m.escape(), Action::Close);

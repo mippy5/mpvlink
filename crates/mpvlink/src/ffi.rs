@@ -35,7 +35,8 @@ pub union mpv_node_u {
     pub flag: c_int,
     pub int64: i64,
     pub double_: f64,
-    /// mpv_node_list* / mpv_byte_array* (unused here).
+    /// mpv_node_list* (maps; lists unused here) / mpv_byte_array* (unused).
+    pub list: *mut mpv_node_list,
     pub ptr: *mut c_void,
 }
 
@@ -45,8 +46,19 @@ pub struct mpv_node {
     pub format: c_int,
 }
 
+#[repr(C)]
+pub struct mpv_node_list {
+    pub num: c_int,
+    pub values: *mut mpv_node,
+    /// Only for maps.
+    pub keys: *mut *mut c_char,
+}
+
 pub const MPV_FORMAT_NONE: c_int = 0;
 pub const MPV_FORMAT_STRING: c_int = 1;
+pub const MPV_FORMAT_INT64: c_int = 4;
+pub const MPV_FORMAT_DOUBLE: c_int = 5;
+pub const MPV_FORMAT_NODE_MAP: c_int = 8;
 
 pub const MPV_EVENT_NONE: c_int = 0;
 pub const MPV_EVENT_SHUTDOWN: c_int = 1;

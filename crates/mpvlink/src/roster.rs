@@ -5,7 +5,7 @@
 //! Pure drawing (no mpv calls); the plugin puts the result in an osd-overlay
 //! and uses the returned row areas for clicks.
 
-use crate::ass::{Ass, Color, Rect, TextStyle, escape, span};
+use crate::ass::{Ass, Color, Rect, TextStyle, elide, escape, span, text_width};
 use crate::menu::{ACCENT, TEXT, TEXT_FAINT, TEXT_MUTED, WARNING};
 use crate::session::{Member, RoomState};
 use mpvlink_rtc::proto::PeerId;
@@ -148,43 +148,6 @@ fn draw_member(ass: &mut Ass, member: &Member, inner: Rect, cy: f64, targeted: b
         let style = TextStyle { align: 5, size: 11.0, bold: true, spacing: 0.5, color: TEXT, ..Default::default() };
         ass.text(tx, ty, &style, "LIVE");
     }
-}
-
-/// Rough rendered width of `text` at font size `size`. There's no way to
-/// measure text from here, so this uses typical proportional-font widths
-/// (calibrated against mpv's default OSD font, erring slightly wide).
-fn text_width(text: &str, size: f64) -> f64 {
-    text.chars()
-        .map(|c| match c {
-            'i' | 'l' | 'j' | 't' | 'f' | 'I' | '.' | ',' | ':' | ';' | '\'' | '|' | '!' | ' ' => 0.3,
-            'm' | 'w' | 'M' | 'W' => 0.85,
-            'A'..='Z' | '0'..='9' => 0.65,
-            c if c.is_ascii() => 0.52,
-            // CJK, emoji and other wide scripts.
-            c if c >= '\u{1100}' => 1.0,
-            _ => 0.6,
-        })
-        .sum::<f64>()
-        * size
-        * 0.88
-}
-
-/// `text`, shortened with an ellipsis if it's wider than `max` at `size`.
-fn elide(text: &str, size: f64, max: f64) -> String {
-    if text_width(text, size) <= max {
-        return text.to_string();
-    }
-    let budget = max - text_width("…", size);
-    let mut out = String::new();
-    let mut width = 0.0;
-    for c in text.chars() {
-        width += text_width(c.encode_utf8(&mut [0; 4]), size);
-        if width > budget {
-            break;
-        }
-        out.push(c);
-    }
-    out.trim_end().to_string() + "…"
 }
 
 #[cfg(test)]

@@ -55,7 +55,7 @@ Everyone in a room needs the same server. Run your own on a small Linux
 server: [docs/deploy.md](docs/deploy.md) walks through it, including HTTPS
 with a domain or a bare IP address.
 
-Then in mpv press `Ctrl+j`, click **Settings** (or `Ctrl+,`), enter the
+Then in mpv press `Ctrl+j`, click the gear at the top right (or `Ctrl+,`), enter the
 server address (e.g. `wss://signal.example.com`) and save.
 
 ### 3. Join a room
@@ -84,8 +84,8 @@ For your own `input.conf`: `script-binding mpvlink/toggle-menu`,
 
 ### Options
 
-Each of these can also be set in the menu (**Settings**, its **Advanced**
-page, and that page's **Encoding** page). `--script-opts` (or `script-opts-append=` in `mpv.conf`) overrides
+Each of these can also be set in the menu's settings (the gear), where they're
+grouped by what they're for and the page scrolls. `--script-opts` (or `script-opts-append=` in `mpv.conf`) overrides
 what's saved there:
 
 | Option | Meaning |
@@ -113,7 +113,7 @@ what's saved there:
   HDR is converted without tone mapping.
 - Subtitles are drawn into the video by default, with your mpv subtitle delay
   and style settings; or viewers get every subtitle track to choose from
-  (Settings → Advanced).
+  (Settings → Your stream).
 - Only files and `http(s)://` links can be streamed, not YouTube links, and
   not window or screen capture (planned).
 

@@ -11,7 +11,7 @@
 //!   script-binding mpvlink/toggle-stats show or hide the statistics panel (until restart)
 //!
 //! Options (`--script-opts=key=value,...`); these override saved settings
-//! (Settings, its Advanced page, and that page's Encoding page):
+//! (on the settings page, opened with the menu's gear):
 //!   mpvlink-server=wss://host       signaling server (default: ws://127.0.0.1:8787)
 //!   mpvlink-ffmpeg=/path/to/ffmpeg  ffmpeg for streaming your own videos (default: found on PATH)
 //!   mpvlink-kbps=6000               bitrate of your stream in kb/s, or "source", or e.g. "1.5x"
@@ -52,6 +52,7 @@ mod stream;
 mod subexport;
 mod substyle;
 mod telemetry;
+mod toast;
 mod tracking;
 mod webm;
 
@@ -59,13 +60,14 @@ use bitrate::Bitrate;
 use jitter::Smoothing;
 use encoding::{Encoding, EncodingValues, Format};
 use menu::{
-    Action, AdvancedContext, AdvancedValues, EncodingContext, Layout, Menu, Placement, SettingsContext, SettingsField,
-    SettingsValues,
+    Action, AdvancedContext, AdvancedValues, EncodingContext, Layout, Menu, Placement, SettingsContext, SettingsContexts,
+    SettingsField, SettingsSaved, SettingsValues,
 };
 use mpv::{Event, Mpv};
 use mpvlink_rtc::proto::{AnimeEpisode, PeerId};
 use profile::Profile;
 use session::{NowPlaying, Session, SessionConfig, SessionEvent};
+use std::cell::RefCell;
 use std::ffi::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -80,6 +82,9 @@ const ROSTER_OVERLAY: &str = "2";
 const SUBTITLE_OVERLAY: &str = "3";
 const IDLE_OVERLAY: &str = "4";
 const STATS_OVERLAY: &str = "5";
+/// Never shown: for measuring the OSD font (see `measure_font`).
+const MEASURE_OVERLAY: &str = "6";
+const TOAST_OVERLAY: &str = "7";
 /// osd-overlay z order (higher draws on top; mpv sorts every client's
 /// overlays together, and other scripts mostly use 0). The menu takes input
 /// exclusively while open, so it has to be seen above anything another
@@ -87,6 +92,9 @@ const STATS_OVERLAY: &str = "5";
 /// so they don't cover another script's menus.
 const MENU_Z: &str = "10000";
 const PANEL_Z: &str = "0";
+/// Messages about what just happened show above everything of ours,
+/// including the open menu (they're often about what was done in it).
+const TOAST_Z: &str = "10001";
 /// Ctrl+Z, while an AniList update can be undone.
 const UNDO_SECTION: &str = "mpvlink-undo";
 /// mpvlink's client id on AniList (https://anilist.co/settings/developer,
@@ -237,6 +245,9 @@ struct Plugin {
     /// and when it's next redrawn.
     stats_on: bool,
     stats_next_draw: Option<Instant>,
+    /// The message showing at the top (see `osd`), and until when. In a
+    /// cell, as messages come from everywhere, read-only methods included.
+    toast: RefCell<Option<(String, Instant)>>,
     /// The subtitle line of the stream we're watching, as drawn.
     subtitle: String,
     /// Counts finished seeks, for our stream to follow.
@@ -294,6 +305,7 @@ impl Plugin {
             roster_linger: Duration::from_millis(500),
             stats_on: false,
             stats_next_draw: None,
+            toast: RefCell::new(None),
             subtitle: String::new(),
             seeks: Arc::new(AtomicU64::new(0)),
             burned_subtitles: None,
@@ -415,6 +427,8 @@ impl Plugin {
             format!("UP {}", b("up")),
             format!("DOWN {}", b("down")),
             format!("RIGHT {}", b("right")),
+            format!("WHEEL_UP {}", b("scroll-up")),
+            format!("WHEEL_DOWN {}", b("scroll-down")),
         ]
         .join("\n");
         // define-section/enable-section are documented as deprecated for
@@ -459,10 +473,12 @@ impl Plugin {
     }
 
     fn layout(&self) -> Layout {
-        let fields = self.menu.as_ref().map_or(0, Menu::field_count);
         let place = self.menu_drag.map_or_else(|| Placement::parse(&self.profile.menu_position), |(_, place)| place);
         let (w, h) = self.osd_size();
-        Layout::placed(w, h, fields, place)
+        match &self.menu {
+            Some(menu) => menu.layout(w, h, place),
+            None => Layout::placed(w, h, 0, place),
+        }
     }
 
     /// The mouse moved while dragging the menu: move it along.
@@ -660,21 +676,45 @@ impl Plugin {
                 self.create_room(&name);
             }
             Action::OpenSettings => {
-                let values = SettingsValues {
-                    server: self.profile.server.clone(),
-                    ffmpeg: self.profile.ffmpeg.clone(),
-                    anilist: self.tracker.token().to_string(),
+                let values = SettingsSaved {
+                    general: SettingsValues {
+                        server: self.profile.server.clone(),
+                        ffmpeg: self.profile.ffmpeg.clone(),
+                        anilist: self.tracker.token().to_string(),
+                    },
+                    advanced: AdvancedValues {
+                        bitrate: self.profile.bitrate.clone(),
+                        smoothing: self.profile.smoothing.clone(),
+                        stats: self.profile.stats.clone(),
+                        viewer_subtitles: self.profile.viewer_subtitles.clone(),
+                        stun: self.profile.stun.clone(),
+                    },
+                    encoding: self.saved_encoding_values(),
                 };
-                let context = SettingsContext {
-                    server_override: self.script_opt("mpvlink-server"),
-                    ffmpeg_override: self.script_opt("mpvlink-ffmpeg"),
-                    ffmpeg_found: ffmpeg::locate(&self.ffmpeg_setting()),
-                    server_required: !self.server_configured(),
-                    anilist_user: (!self.tracker.user().is_empty()).then(|| self.tracker.user().to_string()),
-                    anilist_ready: self.anilist_client().is_some(),
+                let contexts = SettingsContexts {
+                    general: SettingsContext {
+                        server_override: self.script_opt("mpvlink-server"),
+                        ffmpeg_override: self.script_opt("mpvlink-ffmpeg"),
+                        ffmpeg_found: ffmpeg::locate(&self.ffmpeg_setting()),
+                        server_required: !self.server_configured(),
+                        anilist_user: (!self.tracker.user().is_empty()).then(|| self.tracker.user().to_string()),
+                        anilist_ready: self.anilist_client().is_some(),
+                    },
+                    advanced: AdvancedContext {
+                        bitrate_override: self.script_opt("mpvlink-kbps"),
+                        smoothing_override: self.script_opt("mpvlink-smoothing"),
+                        stats_override: self.script_opt("mpvlink-stats"),
+                        viewer_subtitles_override: self.script_opt("mpvlink-subtitles"),
+                        stun_override: self.script_opt("mpvlink-stun"),
+                    },
+                    // Which encoders this ffmpeg has (it runs ffmpeg once).
+                    encoding: EncodingContext {
+                        encoders: ffmpeg::video_encoders(&self.ffmpeg_setting()),
+                        overrides: self.encoding_overrides(),
+                    },
                 };
                 if let Some(menu) = self.menu.as_mut() {
-                    menu.open_settings(&values, context);
+                    menu.open_settings(&values, contexts);
                 }
                 self.redraw();
             }
@@ -684,10 +724,11 @@ impl Plugin {
                 }
                 self.redraw();
             }
-            Action::SaveSettings { values } => {
+            Action::SaveSettings(saved) => {
+                let SettingsSaved { general, advanced, encoding } = *saved;
                 // Check an ffmpeg path now, rather than when streaming fails.
-                if !values.ffmpeg.is_empty()
-                    && let Err(problem) = ffmpeg::locate(&self.expand_user_path(&values.ffmpeg))
+                if !general.ffmpeg.is_empty()
+                    && let Err(problem) = ffmpeg::locate(&self.expand_user_path(&general.ffmpeg))
                 {
                     if let Some(menu) = self.menu.as_mut() {
                         menu.reject_setting(SettingsField::Ffmpeg, problem);
@@ -698,7 +739,21 @@ impl Plugin {
                 if let Some(menu) = self.menu.as_mut() {
                     menu.close_settings();
                 }
-                self.save_settings(values);
+                let mut notes = self.save_settings(general);
+                let (more, mut restart) = self.save_advanced(advanced);
+                notes.extend(more);
+                if let Some(note) = self.save_encoding(encoding) {
+                    notes.push(note);
+                    restart = true;
+                }
+                if !notes.is_empty() {
+                    self.save_profile();
+                    self.osd(&notes.join("\n"), 5000);
+                }
+                if restart {
+                    // Restarts our stream, if we're streaming.
+                    self.on_file_loaded();
+                }
                 let needs_server = !self.server_configured();
                 if let Some(menu) = self.menu.as_mut() {
                     menu.set_needs_server(needs_server);
@@ -715,32 +770,6 @@ impl Plugin {
                     }
                 }
             }
-            Action::OpenAdvanced => {
-                let values = AdvancedValues {
-                    bitrate: self.profile.bitrate.clone(),
-                    smoothing: self.profile.smoothing.clone(),
-                    stats: self.profile.stats.clone(),
-                    viewer_subtitles: self.profile.viewer_subtitles.clone(),
-                    stun: self.profile.stun.clone(),
-                };
-                let context = AdvancedContext {
-                    bitrate_override: self.script_opt("mpvlink-kbps"),
-                    smoothing_override: self.script_opt("mpvlink-smoothing"),
-                    stats_override: self.script_opt("mpvlink-stats"),
-                    viewer_subtitles_override: self.script_opt("mpvlink-subtitles"),
-                    stun_override: self.script_opt("mpvlink-stun"),
-                };
-                if let Some(menu) = self.menu.as_mut() {
-                    menu.open_advanced(&values, context);
-                }
-                self.redraw();
-            }
-            Action::CloseAdvanced => {
-                if let Some(menu) = self.menu.as_mut() {
-                    menu.close_advanced();
-                }
-                self.redraw();
-            }
             Action::SearchShows { query } => {
                 self.tracker.search(&query);
                 self.redraw();
@@ -748,38 +777,6 @@ impl Plugin {
             Action::PickShow { media_id } => {
                 self.tracker.choose(media_id);
                 self.close_menu();
-            }
-            Action::SaveAdvanced { values } => {
-                if let Some(menu) = self.menu.as_mut() {
-                    menu.close_advanced();
-                }
-                self.redraw();
-                self.save_advanced(values);
-            }
-            Action::OpenEncoding => {
-                let values = self.saved_encoding_values();
-                // Which encoders this ffmpeg has (it runs ffmpeg once).
-                let context = EncodingContext {
-                    encoders: ffmpeg::video_encoders(&self.ffmpeg_setting()),
-                    overrides: self.encoding_overrides(),
-                };
-                if let Some(menu) = self.menu.as_mut() {
-                    menu.open_encoding(&values, context);
-                }
-                self.redraw();
-            }
-            Action::CloseEncoding => {
-                if let Some(menu) = self.menu.as_mut() {
-                    menu.close_encoding();
-                }
-                self.redraw();
-            }
-            Action::SaveEncoding { values } => {
-                if let Some(menu) = self.menu.as_mut() {
-                    menu.close_encoding();
-                }
-                self.redraw();
-                self.save_encoding(values);
             }
         }
     }
@@ -831,9 +828,11 @@ impl Plugin {
     }
 
     /// Persist the encoding settings ("" = default); our stream restarts with them.
-    fn save_encoding(&mut self, values: EncodingValues) {
+    /// Take the encoding settings ("" = default); what to say, if they changed.
+    /// The caller saves the profile and restarts our stream.
+    fn save_encoding(&mut self, values: EncodingValues) -> Option<String> {
         if values == self.saved_encoding_values() {
-            return;
+            return None;
         }
         let p = &mut self.profile;
         p.video_format = values.format;
@@ -842,7 +841,6 @@ impl Plugin {
         p.keyframes = values.keyframes;
         p.max_resolution = values.resolution;
         p.max_fps = values.fps;
-        self.save_profile();
         let e = self.encoding_setting();
         let mut note = match e.format {
             Format::Copy => "Video for viewers: as the file has it".to_string(),
@@ -856,14 +854,13 @@ impl Plugin {
         if self.encoding_overrides() != EncodingValues::default() {
             note += "\n(--script-opts overrides some of these)";
         }
-        self.osd(&note, 5000);
-        // Restarts our stream, if we're streaming.
-        self.on_file_loaded();
+        Some(note)
     }
 
-    /// Persist the advanced settings ("" = default) and say what changed.
-    /// A new bitrate restarts our stream with it.
-    fn save_advanced(&mut self, values: AdvancedValues) {
+    /// Take the advanced settings ("" = default): what changed, and whether
+    /// our stream needs restarting for it (a new bitrate, say). The caller
+    /// saves the profile.
+    fn save_advanced(&mut self, values: AdvancedValues) -> (Vec<String>, bool) {
         let mut notes = Vec::new();
         let mut restart = false;
         if values.bitrate != self.profile.bitrate {
@@ -918,15 +915,7 @@ impl Plugin {
                 notes.push(format!("Applies the next time you join (still in room {}).", session.room()));
             }
         }
-        if notes.is_empty() {
-            return;
-        }
-        self.save_profile();
-        self.osd(&notes.join("\n"), 5000);
-        if restart {
-            // Restarts our stream, if we're streaming.
-            self.on_file_loaded();
-        }
+        (notes, restart)
     }
 
     /// How to smooth streams we watch: --script-opts, else the saved
@@ -989,8 +978,9 @@ impl Plugin {
             .unwrap_or_default()
     }
 
-    /// Persist the settings ("" = default) and say what changed and where it applies.
-    fn save_settings(&mut self, values: SettingsValues) {
+    /// Take the general settings ("" = default): what changed and where it
+    /// applies. The caller saves the profile.
+    fn save_settings(&mut self, values: SettingsValues) -> Vec<String> {
         let mut notes = Vec::new();
         if values.anilist != self.tracker.token() {
             // Checked on the worker; the result shows as a message.
@@ -1018,11 +1008,7 @@ impl Plugin {
                 notes.push("(--script-opts overrides the saved ffmpeg)".into());
             }
         }
-        if notes.is_empty() {
-            return;
-        }
-        self.save_profile();
-        self.osd(&notes.join("\n"), 5000);
+        notes
     }
 
     /// mpvlink's AniList client id: --script-opts (for testing), else the
@@ -1711,14 +1697,27 @@ impl Plugin {
     }
 
     /// Show a message at the top center (top-left is the member list's).
+    /// Tell the user what happened: a toast at the top middle, for `ms`
+    /// milliseconds (replacing any showing).
     fn osd(&self, text: &str, ms: u32) {
-        // ${osd-ass-cc/0} turns on ASS tags for the rest of the text: \an8
-        // centers it at the top, and a slightly smaller size keeps longer
-        // messages clear of the member list. Client commands only expand ${...}
-        // when asked to, and "$$" keeps a literal $ from starting a property.
-        let text = format!(r"${{osd-ass-cc/0}}{{\an8\fscx80\fscy80}}{}", ass::escape(text).replace('$', "$$"));
-        let r = self.mpv.command(&["expand-properties", "show-text", &text, &ms.to_string()]);
-        self.log_err("show-text", r);
+        *self.toast.borrow_mut() = Some((text.to_string(), Instant::now() + Duration::from_millis(ms.into())));
+        self.draw_toast();
+    }
+
+    /// Draw the toast (for the window's size now), or take it away once its time is up.
+    fn draw_toast(&self) {
+        let showing = self.toast.borrow().clone().filter(|(_, until)| *until > Instant::now());
+        let Some((text, _)) = showing else {
+            if self.toast.borrow_mut().take().is_some() {
+                self.log_err("osd-overlay", self.mpv.command(&["osd-overlay", TOAST_OVERLAY, "none", ""]));
+            }
+            return;
+        };
+        let (w, h) = self.osd_size();
+        let out = toast::render(&text, w, h);
+        let (rx, ry) = (out.res_x.to_string(), out.res_y.to_string());
+        let r = self.mpv.command(&["osd-overlay", TOAST_OVERLAY, "ass-events", &out.data, &rx, &ry, TOAST_Z]);
+        self.log_err("osd-overlay", r);
     }
 
     /// Handle a `key-binding` client message:
@@ -1800,6 +1799,8 @@ impl Plugin {
                 "up" => menu.vertical(-1),
                 "down" => menu.vertical(1),
                 "right" => menu.arrow(1),
+                "scroll-up" => menu.scroll(-1.0),
+                "scroll-down" => menu.scroll(1.0),
                 "close" => menu.escape(),
                 "paste" => menu.insert(clipboard.as_deref().unwrap_or("")),
                 // Pressing on the heading picks the menu up ("p": a click
@@ -1821,6 +1822,7 @@ impl Plugin {
             OBSERVE_OSD => {
                 self.redraw();
                 self.draw_roster();
+                self.draw_toast();
                 let subtitle = self.subtitle.clone();
                 self.draw_subtitle(&subtitle);
             }
@@ -1882,6 +1884,29 @@ impl Plugin {
         }
     }
 
+    /// Measure how wide mpv's OSD font draws text compared with the
+    /// estimate the panels lay out with (fonts vary: the platform's default,
+    /// or the `osd-font` the user set), so long lines can be fitted in.
+    fn measure_font(&self) {
+        const SAMPLE: &str = "Jitter buffer 120 ms, watched 82% · Received 5.8 Mb/s";
+        const SIZE: f64 = 40.0;
+        // Hidden, with the bounds computed; plain text, as the panels draw it.
+        let data = format!(r"{{\an7\pos(0,0)\bord0\shad0\blur0\fs{SIZE:.0}\b0\fsp0}}{SAMPLE}");
+        let r = self.mpv.command_numbers(&["osd-overlay", MEASURE_OVERLAY, "ass-events", &data, "1280", "720", "0", "yes", "yes"]);
+        let _ = self.mpv.command(&["osd-overlay", MEASURE_OVERLAY, "none", ""]);
+        let bounds = match r {
+            Ok(bounds) => bounds,
+            Err(e) => return eprintln!("[mpvlink] couldn't measure the OSD font: {e}"),
+        };
+        let get = |key: &str| bounds.iter().find(|(k, _)| k == key).map(|(_, v)| *v);
+        let (Some(x0), Some(x1)) = (get("x0"), get("x1")) else { return };
+        let factor = (x1 - x0) / ass::estimated_width(SAMPLE, SIZE);
+        // Outside this, something's off (no font, odd metrics): keep the estimate.
+        if (0.6..=1.8).contains(&factor) {
+            ass::set_font_width(factor);
+        }
+    }
+
     fn run(&mut self) {
         let r = self.mpv.add_stream_protocol(stream::PROTOCOL, stream::open);
         self.log_err("registering mpvlink:// protocol", r);
@@ -1890,6 +1915,7 @@ impl Plugin {
         jitter::set_smoothing(self.smoothing_setting());
         self.stats_on = self.stats_setting();
         self.roster_linger = self.roster_hide_after();
+        self.measure_font();
         // The menu and member list are laid out for the window's size.
         self.log_err("observe", self.mpv.observe(OBSERVE_OSD, "osd-dimensions"));
         self.log_err("observe", self.mpv.observe(OBSERVE_MOUSE, "mouse-pos"));
@@ -1916,7 +1942,15 @@ impl Plugin {
                 .map(|t| t.saturating_duration_since(Instant::now()).as_secs_f64())
                 .reduce(f64::min);
             let tracker_due = self.tracker.poll_in().map(|d| d.as_secs_f64());
-            let timeout = [self.menu.as_ref().map(Menu::until_next_blink), self.until_roster_hides(), stats_due, tick_due, tracker_due]
+            let toast_due = self.toast.borrow().as_ref().map(|(_, until)| until.saturating_duration_since(Instant::now()).as_secs_f64());
+            let timeout = [
+                self.menu.as_ref().map(Menu::until_next_blink),
+                self.until_roster_hides(),
+                stats_due,
+                tick_due,
+                tracker_due,
+                toast_due,
+            ]
                 .into_iter()
                 .flatten()
                 .reduce(f64::min)
@@ -1948,6 +1982,9 @@ impl Plugin {
             self.update_roster_visibility();
             if self.stats_next_draw.is_some_and(|t| t <= Instant::now()) {
                 self.draw_stats();
+            }
+            if self.toast.borrow().as_ref().is_some_and(|(_, until)| *until <= Instant::now()) {
+                self.draw_toast();
             }
             if self.tracking_tick.is_some_and(|t| t <= Instant::now()) {
                 self.on_tracking_tick();

@@ -37,8 +37,8 @@ To stop, close the video or click someone else's name.
 
 Streaming needs **ffmpeg** (it encodes the video). mpvlink looks for it on your
 PATH, and on macOS also in Homebrew's usual locations. To use a different one,
-open the menu (`Ctrl+j`), click **Settings** (or press `Ctrl+,`) and enter its
-path under **ffmpeg**; the page shows which ffmpeg is in use. Or set it in
+open the menu (`Ctrl+j`), click the gear (or press `Ctrl+,`) and enter its
+path under **ffmpeg** (in **Your stream**); the page shows which ffmpeg is in use. Or set it in
 `mpv.conf`, which overrides the saved setting:
 
 ```
@@ -49,8 +49,8 @@ Hardware encoding is used when available (VideoToolbox on macOS; NVENC,
 Quick Sync or AMF on Windows/Linux), else a software encoder. By default the
 stream is H.264, at most 1080p; see "Encoding" below for other choices.
 
-The video bitrate is 6000 kbit/s by default. To change it, open **Settings**,
-then **Advanced**, and pick one of these:
+The video bitrate is 6000 kbit/s by default. To change it, open settings
+(**Your stream → Stream bitrate**) and pick one of these:
 
 - **Match source:** the bitrate of the video you play. A video larger than
   the largest size sent (1080p by default) is scaled down, and so is its
@@ -73,7 +73,7 @@ other means (like `ytdl://` or YouTube links) can't yet.
 
 ## Encoding
 
-**Settings → Advanced → Encoding** (the button at the top right) decides how
+**Settings → Video encoding** decides how
 your stream's video is made. Changes apply to your stream right away.
 
 | Setting | Choices | `--script-opts` |
@@ -112,7 +112,7 @@ your stream's video is made. Changes apply to your stream right away.
 By default your subtitles are drawn into the picture, exactly as you see
 them. Viewers can't change or turn them off.
 
-Instead, **Settings → Advanced → Subtitles for viewers → As tracks** (or
+Instead, **Settings → Your stream → Subtitles for viewers → As tracks** (or
 `mpvlink-subtitles=tracks`) sends viewers every subtitle track of the file you
 stream, plus the fonts attached to it, so styled (ASS) subtitles look as
 meant. Each viewer then picks a track, or none, with mpv's usual keys (`j`,
@@ -160,7 +160,7 @@ that unevenness looks like small stutters. So each frame is held until its
 time: its timestamp plus a short delay that covers the slowest recent arrivals.
 Audio is held back by the same amount, keeping lip sync.
 
-Choose how much in **Settings → Advanced → Smooth playback** (applies right
+Choose how much in **Settings → Watching → Smooth playback** (applies right
 away):
 
 - **Auto** (default): just enough delay for the jitter measured over the last
@@ -189,7 +189,7 @@ keyframe (at most a second).
 
 ## Statistics panel
 
-For tracking down problems, **Settings → Advanced → Statistics panel** (or
+For tracking down problems, **Settings → Watching → Statistics panel** (or
 `mpvlink-stats=yes`) adds a panel in the top-right corner. It shows and hides
 with the member list.
 

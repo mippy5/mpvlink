@@ -1,14 +1,10 @@
-//! The "Encoding" page (opened from Advanced settings): how your stream's
+//! Video encoding, a group of rows on the settings page: how your stream's
 //! video is made. Sent as the file has it, or encoded as H.264, H.265 or
 //! AV1 by an encoder of your choice; speed or quality; how often keyframes
 //! come; and the largest size and frame rate sent.
 
-use super::advanced::segments;
-use super::{
-    ACCENT, Action, ButtonKind, Caret, FIELD, FIELD_EDGE, Hit, Layout, TEXT, TEXT_FAINT, TEXT_MUTED, WARNING, draw_button,
-    draw_panel,
-};
-use crate::ass::{Ass, Color, Rect, TextStyle, escape};
+use super::{Action, Caret, Group, TEXT_FAINT, WARNING, draw_row, segments};
+use crate::ass::{Ass, Color, Rect};
 use crate::encoding::{self, EncodingValues, FPS_CHOICES, Format, HEIGHT_CHOICES, KEYFRAME_CHOICES, Speed};
 use mpvlink_rtc::codec::VideoCodec;
 
@@ -86,12 +82,11 @@ impl Choice {
     }
 }
 
-pub struct EncodingMenu {
+pub struct EncodingGroup {
     rows: [Choice; 6],
     context: EncodingContext,
     focus: Row,
-    hover: Hit,
-    pub(super) caret: Caret,
+    caret: Caret,
 }
 
 fn seconds(s: f64) -> String {
@@ -99,9 +94,7 @@ fn seconds(s: f64) -> String {
     n.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-impl EncodingMenu {
-    pub const FIELDS: usize = Row::ALL.len();
-
+impl EncodingGroup {
     pub fn new(values: &EncodingValues, context: EncodingContext) -> Self {
         let format = Choice::new(
             Format::CHOICES.iter().map(|f| (f.saved().to_string(), f.label().to_string())).collect(),
@@ -148,7 +141,6 @@ impl EncodingMenu {
             rows: [format, Choice::new(Vec::new(), "", |_, _| false), speed, keyframes, resolution, fps],
             context,
             focus: Row::Format,
-            hover: Hit::None,
             caret: Caret::new(),
         };
         menu.rows[Row::Encoder.index()] = menu.encoder_choice(&values.encoder);
@@ -188,103 +180,16 @@ impl EncodingMenu {
         Action::Redraw
     }
 
-    fn focus(&mut self, row: Row) -> Action {
-        if row == self.focus || !self.enabled(row) {
-            return Action::None;
-        }
-        self.focus = row;
-        Action::Redraw
-    }
-
-    pub fn insert(&mut self, text: &str) -> Action {
-        if text == " " { self.arrow(1) } else { Action::None }
-    }
-
-    pub fn backspace(&mut self) -> Action {
-        Action::None
-    }
-
-    pub fn clear(&mut self) -> Action {
-        Action::None
-    }
-
-    /// Left/Right arrows: change the focused choice.
-    pub fn arrow(&mut self, by: isize) -> Action {
-        let row = self.focus;
-        if self.rows[row.index()].step(by) { self.changed(row) } else { Action::None }
-    }
-
-    fn focus_step(&mut self, by: usize) -> Action {
-        let mut i = self.focus.index();
-        for _ in 0..Row::ALL.len() {
-            i = (i + by) % Row::ALL.len();
-            if self.enabled(Row::ALL[i]) {
-                return self.focus(Row::ALL[i]);
-            }
-        }
-        Action::None
-    }
-
-    pub fn focus_next(&mut self) -> Action {
-        self.focus_step(1)
-    }
-
-    pub fn focus_prev(&mut self) -> Action {
-        self.focus_step(Row::ALL.len() - 1)
-    }
-
-    pub fn submit(&mut self) -> Action {
+    pub(super) fn submit(&self) -> EncodingValues {
         let value = |row: Row| self.rows[row.index()].value();
-        Action::SaveEncoding {
-            values: EncodingValues {
-                format: value(Row::Format),
-                encoder: value(Row::Encoder),
-                speed: value(Row::Speed),
-                keyframes: value(Row::Keyframes),
-                resolution: value(Row::Resolution),
-                fps: value(Row::Fps),
-            },
+        EncodingValues {
+            format: value(Row::Format),
+            encoder: value(Row::Encoder),
+            speed: value(Row::Speed),
+            keyframes: value(Row::Keyframes),
+            resolution: value(Row::Resolution),
+            fps: value(Row::Fps),
         }
-    }
-
-    pub fn click(&mut self, hit: Hit, pos: (f64, f64), l: &Layout) -> Action {
-        match hit {
-            Hit::Primary => self.submit(),
-            Hit::Cancel => Action::CloseEncoding,
-            // "Use default": the focused row back to its default.
-            Hit::Left => {
-                let row = self.focus;
-                let choice = &mut self.rows[row.index()];
-                let default = choice.options.iter().position(|(saved, _)| saved.is_empty());
-                match default {
-                    Some(i) if choice.pick(i) => self.changed(row),
-                    _ => Action::None,
-                }
-            }
-            Hit::Field(i) => {
-                let Some(&row) = Row::ALL.get(i) else { return Action::None };
-                if !self.enabled(row) {
-                    return Action::None;
-                }
-                let focused = self.focus(row);
-                let choice = &mut self.rows[i];
-                let picked = segments(l.field(i), choice.options.len()).iter().position(|s| s.contains(pos));
-                match picked {
-                    Some(p) if choice.pick(p) => self.changed(row),
-                    _ => focused,
-                }
-            }
-            Hit::Header | Hit::None => Action::None,
-        }
-    }
-
-    pub fn hover(&mut self, hit: Hit) -> Action {
-        let hit = if matches!(hit, Hit::Primary | Hit::Cancel | Hit::Left) { hit } else { Hit::None };
-        if hit == self.hover {
-            return Action::None;
-        }
-        self.hover = hit;
-        Action::Redraw
     }
 
     /// The line under a row.
@@ -339,143 +244,165 @@ impl EncodingMenu {
             }),
         }
     }
-
-    pub fn render(&self, l: &Layout) -> String {
-        let mut ass = Ass::new();
-        draw_panel(&mut ass, l, "Encoding", "How your stream's video is made. Applies to your stream right away.");
-        for row in Row::ALL {
-            let choice = &self.rows[row.index()];
-            let labels: Vec<&str> = choice.options.iter().map(|(_, label)| label.as_str()).collect();
-            let enabled = self.enabled(row);
-            draw_row(&mut ass, l.field(row.index()), row.label(), &labels, choice.chosen, self.focus == row, enabled, self.helper(row));
-        }
-        draw_button(&mut ass, l.left, "Use default", ButtonKind::Secondary { enabled: true }, self.hover == Hit::Left);
-        draw_button(&mut ass, l.cancel, "Cancel", ButtonKind::Ghost, self.hover == Hit::Cancel);
-        draw_button(&mut ass, l.primary, "Save", ButtonKind::Primary { enabled: true }, self.hover == Hit::Primary);
-        ass.finish()
-    }
 }
 
-/// A row of options in a field-sized box (the chosen one filled), with its
-/// label above and a helper line below; dimmed when it doesn't apply.
-#[allow(clippy::too_many_arguments)]
-fn draw_row(
-    ass: &mut Ass,
-    rect: Rect,
-    label: &str,
-    options: &[&str],
-    chosen: Option<usize>,
-    focused: bool,
-    enabled: bool,
-    (helper, helper_color): (String, Color),
-) {
-    let dim = |c: Color| if enabled { c } else { c.with_opacity(90) };
-    let label_style = TextStyle { size: 14.0, bold: true, color: dim(TEXT_MUTED), spacing: 1.0, ..Default::default() };
-    ass.text(rect.x, rect.y - 24.0, &label_style, label);
-    let ring = if focused && enabled { (2.0, ACCENT) } else { (1.0, FIELD_EDGE) };
-    ass.rect(rect, 8.0, FIELD, Some(ring), 0.0);
-    for (i, (seg, option)) in segments(rect, options.len()).into_iter().zip(options).enumerate() {
-        let on = chosen == Some(i);
-        if on {
-            ass.rect(seg, 6.0, dim(ACCENT), None, 0.0);
-        }
-        let color = dim(if on { TEXT } else { TEXT_MUTED });
-        // Small enough to fit (many encoders make narrow segments).
-        let size = (seg.w / (option.chars().count().max(1) as f64 * 0.56)).clamp(11.0, 18.0);
-        let (x, y) = seg.center();
-        ass.text(x, y, &TextStyle { align: 5, size, bold: on, color, ..Default::default() }, &escape(option));
+impl Group for EncodingGroup {
+    fn len(&self) -> usize {
+        Row::ALL.len()
     }
-    let small = TextStyle { size: 15.0, color: helper_color, ..Default::default() };
-    ass.text(rect.x, rect.y + rect.h + 10.0, &small, &escape(&helper));
+
+    /// Copying the file's video, only the format applies.
+    fn focusable(&self, i: usize) -> bool {
+        self.enabled(Row::ALL[i])
+    }
+
+    fn focused(&self) -> usize {
+        self.focus.index()
+    }
+
+    fn set_focus(&mut self, i: usize) {
+        self.focus = Row::ALL[i];
+    }
+
+    fn insert(&mut self, text: &str) -> Action {
+        if text == " " { self.arrow(1) } else { Action::None }
+    }
+
+    fn backspace(&mut self) -> Action {
+        Action::None
+    }
+
+    fn clear(&mut self) -> Action {
+        Action::None
+    }
+
+    /// Left/Right arrows: change the focused choice.
+    fn arrow(&mut self, by: isize) -> Action {
+        let row = self.focus;
+        if self.rows[row.index()].step(by) { self.changed(row) } else { Action::None }
+    }
+
+    /// The focused row back to its default.
+    fn use_default(&mut self) -> Action {
+        let row = self.focus;
+        let choice = &mut self.rows[row.index()];
+        let default = choice.options.iter().position(|(saved, _)| saved.is_empty());
+        match default {
+            Some(i) if choice.pick(i) => self.changed(row),
+            _ => Action::None,
+        }
+    }
+
+    /// Focus the row and pick the option clicked.
+    fn click_field(&mut self, i: usize, pos: (f64, f64), rect: Rect) -> Action {
+        let row = Row::ALL[i];
+        if !self.enabled(row) {
+            return Action::None;
+        }
+        self.focus = row;
+        let choice = &mut self.rows[i];
+        match segments(rect, choice.options.len()).iter().position(|s| s.contains(pos)) {
+            Some(p) if choice.pick(p) => self.changed(row),
+            _ => Action::Redraw,
+        }
+    }
+
+    fn caret(&self) -> &Caret {
+        &self.caret
+    }
+
+    fn draw(&self, ass: &mut Ass, i: usize, rect: Rect, active: bool) {
+        let row = Row::ALL[i];
+        let choice = &self.rows[i];
+        let labels: Vec<&str> = choice.options.iter().map(|(_, label)| label.as_str()).collect();
+        let focused = active && self.focus == row;
+        draw_row(ass, rect, row.label(), &labels, choice.chosen, focused, self.enabled(row), self.helper(row));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn layout() -> Layout {
-        Layout::new(1280.0, 720.0, EncodingMenu::FIELDS)
-    }
+    /// Where a row's box is drawn (the page decides; any place will do).
+    const BOX: Rect = Rect::new(40.0, 100.0, 496.0, 50.0);
 
     fn context() -> EncodingContext {
         EncodingContext { encoders: vec!["h264_videotoolbox", "libx264", "libx265", "libsvtav1"], ..Default::default() }
     }
 
-    fn saved(values: EncodingValues) -> Action {
-        Action::SaveEncoding { values }
+    fn labels(g: &EncodingGroup, row: Row) -> Vec<&str> {
+        g.rows[row.index()].options.iter().map(|(_, l)| l.as_str()).collect()
+    }
+
+    fn pick(g: &mut EncodingGroup, row: Row, option: usize) -> Action {
+        let n = g.rows[row.index()].options.len();
+        g.click_field(row.index(), segments(BOX, n)[option].center(), BOX)
+    }
+
+    fn drawn(g: &EncodingGroup, row: Row) -> String {
+        let mut ass = Ass::new();
+        g.draw(&mut ass, row.index(), BOX, true);
+        ass.finish()
     }
 
     #[test]
     fn defaults_save_as_defaults() {
-        let mut m = EncodingMenu::new(&EncodingValues::default(), context());
-        assert_eq!(m.submit(), saved(EncodingValues::default()));
-        assert_eq!(m.rows[Row::Format.index()].chosen, Some(1), "H.264");
-        assert_eq!(m.rows[Row::Resolution.index()].chosen, Some(2), "1080p");
-        let labels: Vec<_> = m.rows[Row::Encoder.index()].options.iter().map(|(_, l)| l.as_str()).collect();
-        assert_eq!(labels, ["Auto", "VideoToolbox", "x264"]);
+        let g = EncodingGroup::new(&EncodingValues::default(), context());
+        assert_eq!(g.submit(), EncodingValues::default());
+        assert_eq!(g.rows[Row::Format.index()].chosen, Some(1), "H.264");
+        assert_eq!(g.rows[Row::Resolution.index()].chosen, Some(2), "1080p");
+        assert_eq!(labels(&g, Row::Encoder), ["Auto", "VideoToolbox", "x264"]);
     }
 
     #[test]
     fn picking_a_format_offers_its_encoders() {
-        let l = layout();
-        let mut m = EncodingMenu::new(&EncodingValues { encoder: "libx264".into(), ..Default::default() }, context());
+        let mut g = EncodingGroup::new(&EncodingValues { encoder: "libx264".into(), ..Default::default() }, context());
         // AV1: its encoders, Auto chosen.
-        let pos = segments(l.field(0), 4)[3].center();
-        assert_eq!(m.click(l.hit(pos), pos, &l), Action::Redraw);
-        let labels: Vec<_> = m.rows[Row::Encoder.index()].options.iter().map(|(_, l)| l.as_str()).collect();
-        assert_eq!(labels, ["Auto", "SVT-AV1"]);
-        m.focus_next();
-        m.arrow(1);
-        let Action::SaveEncoding { values } = m.submit() else { panic!() };
+        assert_eq!(pick(&mut g, Row::Format, 3), Action::Redraw);
+        assert_eq!(labels(&g, Row::Encoder), ["Auto", "SVT-AV1"]);
+        g.set_focus(Row::Encoder.index());
+        g.arrow(1);
+        let values = g.submit();
         assert_eq!((values.format.as_str(), values.encoder.as_str()), ("av1", "libsvtav1"));
     }
 
     #[test]
     fn copying_leaves_only_the_format() {
-        let l = layout();
-        let mut m = EncodingMenu::new(&EncodingValues { fps: "30".into(), ..Default::default() }, context());
-        m.arrow(-1); // H.264 -> As the file
-        assert_eq!(m.format(), Format::Copy);
-        assert_eq!(m.focus_next(), Action::None, "nothing else to focus");
-        let pos = segments(l.field(5), 4)[0].center();
-        assert_eq!(m.click(l.hit(pos), pos, &l), Action::None, "dimmed rows don't change");
-        let Action::SaveEncoding { values } = m.submit() else { panic!() };
+        let mut g = EncodingGroup::new(&EncodingValues { fps: "30".into(), ..Default::default() }, context());
+        g.arrow(-1); // H.264 -> As the file
+        assert_eq!(g.format(), Format::Copy);
+        assert!((1..Row::ALL.len()).all(|i| !g.focusable(i)), "nothing else to focus");
+        assert_eq!(pick(&mut g, Row::Fps, 0), Action::None, "dimmed rows don't change");
+        let values = g.submit();
         assert_eq!((values.format.as_str(), values.fps.as_str()), ("copy", "30"), "the rest is kept");
-        assert!(m.render(&l).contains("Only when encoding."));
+        assert!(drawn(&g, Row::Fps).contains("Only when encoding."));
     }
 
     #[test]
     fn rows_change_with_keys_and_use_default() {
-        let l = layout();
-        let mut m = EncodingMenu::new(&EncodingValues::default(), context());
-        m.focus_next();
-        m.focus_next(); // speed
-        m.arrow(1);
-        m.focus_next(); // keyframes
-        m.insert(" "); // 1 s -> 2 s
-        m.focus_next(); // resolution
-        m.arrow(1); // 1080p -> 720p
-        m.focus_next(); // fps
-        m.arrow(-1); // Source -> 24
-        let Action::SaveEncoding { values } = m.submit() else { panic!() };
+        let mut g = EncodingGroup::new(&EncodingValues::default(), context());
+        g.set_focus(Row::Speed.index());
+        g.arrow(1);
+        g.set_focus(Row::Keyframes.index());
+        g.insert(" "); // 1 s -> 2 s
+        g.set_focus(Row::Resolution.index());
+        g.arrow(1); // 1080p -> 720p
+        g.set_focus(Row::Fps.index());
+        g.arrow(-1); // Source -> 24
         assert_eq!(
-            values,
+            g.submit(),
             EncodingValues { speed: "quality".into(), keyframes: "2".into(), resolution: "720".into(), fps: "24".into(), ..Default::default() }
         );
-        let pos = l.left.center();
-        m.click(l.hit(pos), pos, &l); // fps back to Source
-        let Action::SaveEncoding { values } = m.submit() else { panic!() };
-        assert_eq!(values.fps, "");
-        let pos = l.cancel.center();
-        assert_eq!(m.click(l.hit(pos), pos, &l), Action::CloseEncoding);
+        g.use_default(); // fps back to Source
+        assert_eq!(g.submit().fps, "");
     }
 
     #[test]
     fn values_not_offered_are_kept() {
-        let mut m = EncodingMenu::new(&EncodingValues { keyframes: "3".into(), ..Default::default() }, context());
-        assert_eq!(m.rows[Row::Keyframes.index()].chosen, None);
-        let Action::SaveEncoding { values } = m.submit() else { panic!() };
-        assert_eq!(values.keyframes, "3");
+        let g = EncodingGroup::new(&EncodingValues { keyframes: "3".into(), ..Default::default() }, context());
+        assert_eq!(g.rows[Row::Keyframes.index()].chosen, None);
+        assert_eq!(g.submit().keyframes, "3");
     }
 
     #[test]
@@ -484,11 +411,10 @@ mod tests {
             encoders: vec!["libx264"],
             overrides: EncodingValues { resolution: "720".into(), ..Default::default() },
         };
-        let mut m = EncodingMenu::new(&EncodingValues { format: "h265".into(), ..Default::default() }, context);
-        let ass = m.render(&layout());
-        assert!(ass.contains("Overridden by --script-opts: 720"));
-        assert!(ass.contains("This ffmpeg has no H.265 encoder"));
-        m.arrow(1);
-        assert!(m.render(&layout()).contains("Best picture for the bitrate"));
+        let mut g = EncodingGroup::new(&EncodingValues { format: "h265".into(), ..Default::default() }, context);
+        assert!(drawn(&g, Row::Resolution).contains("Overridden by --script-opts: 720"));
+        assert!(drawn(&g, Row::Encoder).contains("This ffmpeg has no H.265 encoder"));
+        g.arrow(1);
+        assert!(drawn(&g, Row::Format).contains("Best picture for the bitrate"));
     }
 }

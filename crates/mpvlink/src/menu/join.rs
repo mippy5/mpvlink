@@ -2,7 +2,7 @@
 
 use super::{
     Action, ButtonKind, Caret, FieldView, Hit, Layout, MONO_FONT, PASTE_HINT, TEXT, TEXT_FAINT, draw_button,
-    draw_field, draw_panel,
+    draw_field, draw_gear, draw_panel,
 };
 use crate::ass::{Ass, TextStyle};
 
@@ -245,11 +245,11 @@ impl JoinMenu {
         let mut ass = Ass::new();
         if self.needs_server {
             // First things first: the Settings button is the one to press.
-            draw_panel(&mut ass, l, "Join a room", "First, set your signaling server in Settings.");
-            draw_button(&mut ass, l.header, "Settings", ButtonKind::Primary { enabled: true }, self.hover == Hit::Header);
+            draw_panel(&mut ass, l, "Join a room", "First, set your signaling server in Settings (the gear).");
+            draw_gear(&mut ass, l.header, true, self.hover == Hit::Header);
         } else {
             draw_panel(&mut ass, l, "Join a room", "Pick a name, then join with a code or start a new room.");
-            draw_button(&mut ass, l.header, "Settings", ButtonKind::Outline, self.hover == Hit::Header);
+            draw_gear(&mut ass, l.header, false, self.hover == Hit::Header);
         }
 
         let field = |f: Field, label, placeholder, helper, style| FieldView {
